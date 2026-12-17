@@ -395,6 +395,13 @@ const ZONES = {
 // The rule above (12 indicators, 20/80 flash levels, 9 / 5 / 3 counts) was frozen on this date and must not be
 // re-tuned. Signals from this date on are a true forward test; earlier ones were used to design the rule.
 const RULE_LOCKED = '2026-12-17';
+// Masked test of the locked rule (research run 2026-12-17, local top/bottom = extreme close within 30 days either side,
+// caught = zone on within 7 days). other = 8 tokens the rule was never fitted to; pendle = rule re-chosen monthly from past data only.
+const MASKED_TEST = {
+  run: '2026-12-17',
+  bottom: { other: [77, 174], chance: 22, follow: 62, lead: 12, move: -7, pendle: [3, 5], pendleChance: 25 },
+  top: { other: [128, 180], chance: 44, follow: 50, lead: 9, move: 12, pendle: [2, 4], pendleChance: 24 }
+};
 // Round trips: buy the first day in the buy zone, hold, sell the first day in the sell zone.
 function zoneRoundTrips(rows) {
   const trips = []; let pos = null;
@@ -747,6 +754,19 @@ function renderDualChart(containerId, opts) {
   if (opts.bands) for (const b of opts.bands) {
     svg += `<rect x="${pad.left}" y="${yLeft(b.to).toFixed(1)}" width="${cw}" height="${Math.max(0, yLeft(b.from) - yLeft(b.to)).toFixed(1)}" fill="${b.fill}" />`;
     if (b.label) svg += `<text x="${pad.left + 8}" y="${(b.labelAt === 'bottom' ? yLeft(b.from) - 7 : yLeft(b.to) + 15).toFixed(1)}" font-size="11" font-weight="600" fill="${b.labelColor || mutedCol}" opacity="0.9">${b.label}</text>`;
+  }
+  // Optional split in time: everything before opts.xSplit.date is shaded and labelled (e.g. history a rule was designed on).
+  if (opts.xSplit) {
+    const k = data.findIndex((r) => r.date >= opts.xSplit.date), xs = k < 0 ? W - pad.right : xPos(k);
+    if (xs > pad.left) {
+      svg += `<rect x="${pad.left}" y="${pad.top}" width="${(xs - pad.left).toFixed(1)}" height="${ch}" fill="${mutedCol}" opacity="0.07" />`;
+      svg += `<text x="${pad.left + 8}" y="${pad.top + 14}" font-size="11" font-weight="600" fill="${mutedCol}">${opts.xSplit.before}</text>`;
+    }
+    if (k >= 0) {
+      svg += `<line x1="${xs.toFixed(1)}" y1="${pad.top}" x2="${xs.toFixed(1)}" y2="${pad.top + ch}" stroke="${opts.xSplit.color || mutedCol}" stroke-width="1.2" stroke-dasharray="5 4" />`;
+      const room = W - pad.right - xs > 150;
+      svg += `<text x="${(xs + (room ? 6 : -6)).toFixed(1)}" y="${pad.top + (room ? 14 : 30)}" text-anchor="${room ? 'start' : 'end'}" font-size="11" font-weight="600" fill="${opts.xSplit.color || mutedCol}">${opts.xSplit.after}</text>`;
+    }
   }
   const leftAxisCol = opts.rightSeries?.length ? opts.leftSeries[0].color : mutedCol;
   const rightAxisCol = opts.rightSeries?.length ? opts.rightSeries[0].color : mutedCol;
@@ -1112,6 +1132,7 @@ function renderZonesTab() {
     leftSeries: [{ accessor: (r) => r.price, color: ZONES.neutral.color, width: 2.6, colorFn: (r) => ZONES[r.zone].color }],
     // Triangles mark real local bottoms (below the line) and tops (above). Filled = the zone was on, hollow = missed.
     markers: h.pivots.map((v) => ({ index: v.i - (all.length - rows.length), value: v.price, dir: v.type === 'bottom' ? 'up' : 'down', stroke: v.type === 'bottom' ? ZONES.buy.color : ZONES.sell.color, fill: v.caught ? (v.type === 'bottom' ? ZONES.buy.color : ZONES.sell.color) : 'var(--card)' })),
+    xSplit: { date: RULE_LOCKED, before: 'Rule was designed on this history', after: 'Forward test →', color: '#10b981' },
     rightSeries: [{ accessor: (r) => r.nLow, color: '#10b981', type: 'bars' }],
     onHover: readout, onLeave: () => readout(cur)
   });
@@ -1130,15 +1151,15 @@ function renderZonesTab() {
   const { t90 } = heatTestCache;
   document.getElementById('zone-stat').innerHTML = `<strong class="text-[var(--foreground)]">How solid is this?</strong> Across the 12 indicators, cooler readings were followed by stronger 90-day returns (rank correlation ${t90.ic.toFixed(2)}, p ${t90.p < 0.01 ? '< 0.01' : '= ' + t90.p.toFixed(2)}). But the indicators and the light counts were chosen on this same ${all[0].date.slice(0, 4)}–${cur.date.slice(0, 4)} history, and each zone has only a handful of separate episodes, so treat the numbers as a guide, not a forecast. Recent days count more (half-life ${HEAT_HALF_LIFE} days).`;
 
-  const med = (a) => { const v = a.filter((x) => x != null).sort((x, y) => x - y); return v.length ? v[v.length >> 1] : null; };
-  const side = (type) => { const pv = h.pivots.filter((v) => v.type === type), hit = pv.filter((v) => v.caught); return { pv, hit, lead: med(hit.map((v) => v.lead)), gap: med(hit.map((v) => (v.firstPrice ? ((v.price / v.firstPrice) - 1) * 100 : null))) }; };
-  const bt = side('bottom'), tp = side('top');
+  // Masked scorecard. The cross-token and past-only figures come from the research run of MASKED_TEST.run (static);
+  // the forward line counts PENDLE tops/bottoms dated on or after the rule lock, and updates by itself.
+  const fwdPiv = (type) => { const pv = h.pivots.filter((v) => v.type === type && v.date >= RULE_LOCKED); return pv.length ? `${pv.filter((v) => v.caught).length} of ${pv.length} caught` : 'none yet'; };
+  const card = (z, m, type, word, moved) => `<div class="rounded-lg bg-[var(--background)] border border-[var(--border)] p-3 space-y-1.5"><div class="font-semibold" style="color:${z.color}">${word} zone: caught ${m.other[0]} of ${m.other[1]} local ${type}s on 8 other tokens (${Math.round((m.other[0] / m.other[1]) * 100)}%)</div><div class="text-[var(--muted-foreground)]">Random timing would catch ${m.chance}%. The rule was never fitted to those tokens. ${m.follow}% of signals were followed by a local ${type} within 30 days, typically ${m.lead} days later and ${moved}.</div><div class="text-[var(--muted-foreground)]"><strong class="text-[var(--foreground)]">PENDLE, past data only:</strong> ${m.pendle[0]} of ${m.pendle[1]} caught (chance ${m.pendleChance}%) — too few to prove.</div><div class="text-[var(--muted-foreground)]"><strong class="text-[#10b981]">Forward test since ${RULE_LOCKED}:</strong> ${fwdPiv(type)}.</div></div>`;
   document.getElementById('zone-pivots-summary').innerHTML =
-    `<div class="rounded-lg bg-[var(--background)] border border-[var(--border)] p-3"><div class="font-semibold" style="color:${ZONES.sell.color}">Sell zone: on at ${tp.hit.length} of ${tp.pv.length} local tops</div><div class="text-[var(--muted-foreground)] mt-1">When it caught one, it first flashed a median ${tp.lead ?? '--'} days early and the price rose a further ${tp.gap != null ? fmtPct(tp.gap) : '--'} before topping. The tops it missed were the smaller ones.</div></div>` +
-    `<div class="rounded-lg bg-[var(--background)] border border-[var(--border)] p-3"><div class="font-semibold" style="color:${ZONES.buy.color}">Buy zone: on at ${bt.hit.length} of ${bt.pv.length} local bottoms</div><div class="text-[var(--muted-foreground)] mt-1">When it caught one, it first flashed a median ${bt.lead ?? '--'} days early and the price fell a further ${bt.gap != null ? fmtPct(bt.gap) : '--'} before bottoming. So treat a zone as a window of a few weeks, not a single day.</div></div>`;
+    card(ZONES.sell, MASKED_TEST.top, 'top', 'Sell', `${MASKED_TEST.top.move}% higher`) + card(ZONES.buy, MASKED_TEST.bottom, 'bottom', 'Buy', `${Math.abs(MASKED_TEST.bottom.move)}% lower`);
   document.getElementById('zone-pivots-tbody').innerHTML = [...h.pivots].reverse().map((v) => {
     const c = v.type === 'bottom' ? ZONES.buy.color : ZONES.sell.color;
-    return `<tr><td class="py-1.5 pr-3 font-medium" style="color:${c}">${v.type === 'bottom' ? '▲ Bottom' : '▼ Top'}</td><td class="py-1.5 px-2.5 font-mono">${v.date}</td><td class="py-1.5 px-2.5 text-right">${fmtPrice(v.price)}</td><td class="py-1.5 px-2.5 text-right">${v.lights}/12 ${v.type === 'bottom' ? 'oversold' : 'hot'}</td><td class="py-1.5 px-2.5 font-semibold" style="color:${v.caught ? c : 'var(--muted-foreground)'}">${v.caught ? 'Caught' : 'Missed'}</td><td class="py-1.5 px-2.5 text-[var(--muted-foreground)]">${v.caught && v.firstDate ? `${v.firstDate} · ${v.lead}d early at ${fmtPrice(v.firstPrice)}` : '—'}</td><td class="py-1.5 pl-2.5 text-right">${v.caught && v.firstPrice ? fmtPct(((v.price / v.firstPrice) - 1) * 100) : '—'}</td></tr>`;
+    return `<tr><td class="py-1.5 pr-3">${v.date >= RULE_LOCKED ? '<span class="px-1.5 py-0.5 rounded text-[#10b981] bg-[rgba(16,185,129,0.14)] font-medium">Forward test</span>' : '<span class="px-1.5 py-0.5 rounded text-[var(--muted-foreground)] bg-[var(--card)]">Before lock</span>'}</td><td class="py-1.5 px-2.5 font-medium" style="color:${c}">${v.type === 'bottom' ? '▲ Bottom' : '▼ Top'}</td><td class="py-1.5 px-2.5 font-mono">${v.date}</td><td class="py-1.5 px-2.5 text-right">${fmtPrice(v.price)}</td><td class="py-1.5 px-2.5 text-right">${v.lights}/12 ${v.type === 'bottom' ? 'oversold' : 'hot'}</td><td class="py-1.5 px-2.5 font-semibold" style="color:${v.caught ? c : 'var(--muted-foreground)'}">${v.caught ? 'Caught' : 'Missed'}</td><td class="py-1.5 px-2.5 text-[var(--muted-foreground)]">${v.caught && v.firstDate ? `${v.firstDate} · ${v.lead}d early at ${fmtPrice(v.firstPrice)}` : '—'}</td><td class="py-1.5 pl-2.5 text-right">${v.caught && v.firstPrice ? fmtPct(((v.price / v.firstPrice) - 1) * 100) : '—'}</td></tr>`;
   }).join('');
 
   const trips = zoneRoundTrips(all), fwdTrips = trips.filter((t) => t.forward);

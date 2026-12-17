@@ -33,3 +33,7 @@ npx serve .   # or: python3 -m http.server 8080
 - **Data:** PENDLE, ETH and BTC daily closes from Binance (`majors` in `data/pendle.json`), so all three line up to the day.
 - **Limits:** about 3 years of history and only 3–5 separate episodes per zone. A buy zone has meant "bounce likely, often after a further dip", not "the bottom".
 - **Rule locked 2026-12-17:** the 12 indicators, the 20/80 flash levels and the 9 / 5 / 3 counts are frozen (`RULE_LOCKED` in `app.js`). Do not re-tune them. The tab's track record tags every buy signal after that date as a forward test; earlier ones come from the history the rule was designed on.
+
+### Masked top / bottom test
+
+The "Can the Zones Predict the Next Top and Bottom?" card shows only results from data the rule never saw (research run 2026-12-17): eight other tokens the rule was never fitted to, and PENDLE with the rule re-chosen monthly from past data only. PENDLE tops and bottoms before the rule lock are listed as "Before lock" and are not evidence; the chart shades that history. Tops and bottoms dated after the lock are counted automatically as the forward test.
