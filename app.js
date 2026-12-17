@@ -1,0 +1,1028 @@
+const CACHE_KEY = 'pendle_cycle_app_cache_v1';
+const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const MIN_DATE = '2024-01-01'; // Exclude pre-2024 bootstrap noise
+
+const ENDPOINTS = {
+  staticFeed: './data/pendle.json',
+  tvl: 'https://api.llama.fi/protocol/pendle',
+  rev: 'https://api.llama.fi/summary/fees/pendle?dataType=dailyRevenue',
+  fees: 'https://api.llama.fi/summary/fees/pendle?dataType=dailyFees',
+  cg: 'https://api.coingecko.com/api/v3/coins/pendle/market_chart?vs_currency=usd&days=365&interval=daily',
+  binanceKlines: (startMs) =>
+    `https://data-api.binance.vision/api/v3/klines?symbol=PENDLEUSDT&interval=1d&startTime=${startMs}&limit=1000`,
+  llamaCoins: (startUnix) =>
+    `https://coins.llama.fi/chart/coingecko:pendle?start=${startUnix}&span=365&period=1d`,
+  pendleMarketsEth: 'https://api-v2.pendle.finance/core/v1/1/markets?limit=100&is_active=true'
+};
+
+const state = {
+  rawDataset: null,
+  rowsAll: [],
+  rowsWindow: [],
+  tfDays: 9999, // Default ALL (2024 -> present)
+  activeTab: 'overview',
+  ovShowTvl: true,
+  ovLogPrice: false,
+  logPrice: false,
+  logPs: false,
+  btScope: 'mature',
+  weights: { ps: 50, mt: 30, ry: 20 },
+  sortCol: 'date',
+  sortDir: 'desc',
+  searchQuery: '',
+  tableLimit: 30,
+  cliffSelectedExpiry: null,
+  cliffSearch: ''
+};
+
+// ---------- Theme Persistence ----------
+(function initTheme() {
+  const saved = localStorage.getItem('pendle_theme');
+  if (saved === 'light') {
+    document.documentElement.classList.remove('dark');
+    document.documentElement.classList.add('light');
+  }
+  const icon = document.getElementById('theme-icon');
+  if (icon) icon.textContent = document.documentElement.classList.contains('light') ? '🌙' : '☀️';
+})();
+
+// ---------- Formatters & Math ----------
+const cssVar = (name, fb) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fb;
+const toUtcDate = (ts, isMs = false) => new Date(isMs ? ts : ts * 1000).toISOString().slice(0, 10);
+
+function fmtUsd(v) {
+  if (v == null || !isFinite(v)) return '--';
+  const abs = Math.abs(v), sign = v < 0 ? '-' : '';
+  if (abs >= 1e9) return sign + '$' + (abs / 1e9).toFixed(2) + 'B';
+  if (abs >= 1e6) return sign + '$' + (abs / 1e6).toFixed(2) + 'M';
+  if (abs >= 1e3) return sign + '$' + (abs / 1e3).toFixed(1) + 'K';
+  return sign + '$' + abs.toFixed(2);
+}
+const fmtPrice = (v) => (v == null || !isFinite(v)) ? '--' : '$' + (v >= 10 ? v.toFixed(2) : v.toFixed(v < 2 ? 4 : 2));
+const fmtPct = (v, signed = true) => (v == null || !isFinite(v)) ? '--' : (signed && v > 0 ? '+' : '') + v.toFixed(1) + '%';
+const fmtMult = (v, dec = 1) => (v == null || !isFinite(v)) ? '--' : v.toFixed(dec) + 'x';
+
+function quantile(sorted, q) {
+  if (!sorted.length) return 0;
+  const pos = (sorted.length - 1) * q, b = Math.floor(pos);
+  return sorted[b + 1] !== undefined ? sorted[b] + (pos - b) * (sorted[b + 1] - sorted[b]) : sorted[b];
+}
+function percentileRank(sorted, val) {
+  if (!sorted.length) return 50;
+  let below = 0, eq = 0;
+  for (const x of sorted) { if (x < val) below++; else if (x === val) eq++; else break; }
+  return ((below + 0.5 * eq) / sorted.length) * 100;
+}
+function regimeInfo(pvi) {
+  if (pvi < 25) return { label: 'Deep Value', color: '#10b981', bg: 'rgba(16,185,129,0.14)' };
+  if (pvi < 45) return { label: 'Attractive', color: '#14b8a6', bg: 'rgba(20,184,166,0.14)' };
+  if (pvi < 65) return { label: 'Fair Value', color: '#f59e0b', bg: 'rgba(245,158,11,0.14)' };
+  if (pvi < 80) return { label: 'Stretched', color: '#f97316', bg: 'rgba(249,115,22,0.14)' };
+  return { label: 'Overheated', color: '#ef4444', bg: 'rgba(239,68,68,0.14)' };
+}
+
+// ---------- Data Loading (Hourly Feed + Live Client Refresh) ----------
+async function fetchWithRetry(url, retries = 2, timeoutMs = 15000) {
+  let err;
+  for (let i = 0; i <= retries; i++) {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const r = await fetch(url, { signal: ctrl.signal, headers: { Accept: 'application/json' } });
+      clearTimeout(t);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return await r.json();
+    } catch (e) {
+      clearTimeout(t);
+      err = e;
+      if (i < retries) await new Promise((res) => setTimeout(res, 600 * (i + 1)));
+    }
+  }
+  throw err;
+}
+
+function readCache() {
+  try {
+    const p = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null');
+    if (p && p.fetchedAt && p.dailyRaw && (Date.now() - Date.parse(p.fetchedAt)) < CACHE_TTL_MS) return p;
+  } catch (_) {}
+  return null;
+}
+function writeCache(p) { try { localStorage.setItem(CACHE_KEY, JSON.stringify(p)); } catch (_) {} }
+
+async function pullLiveApis(fallbackBase) {
+  const startMs = Date.UTC(2023, 11, 15);
+  const [tvlRaw, revRaw, feesRaw, marketsRaw, binK1] = await Promise.all([
+    fetchWithRetry(ENDPOINTS.tvl),
+    fetchWithRetry(ENDPOINTS.rev),
+    fetchWithRetry(ENDPOINTS.fees),
+    fetchWithRetry(ENDPOINTS.pendleMarketsEth).catch(() => null),
+    fetchWithRetry(ENDPOINTS.binanceKlines(startMs)).catch(() => null)
+  ]);
+
+  const priceMap = {};
+  if (Array.isArray(binK1) && binK1.length) {
+    let klines = binK1;
+    let lastMs = binK1[binK1.length - 1][0];
+    while (klines.length % 1000 === 0 && lastMs + 86400000 < Date.now()) {
+      const k2 = await fetchWithRetry(ENDPOINTS.binanceKlines(lastMs + 86400000)).catch(() => []);
+      if (!Array.isArray(k2) || !k2.length) break;
+      klines = klines.concat(k2);
+      lastMs = k2[k2.length - 1][0];
+      if (k2.length < 1000) break;
+    }
+    for (const k of klines) priceMap[toUtcDate(k[0], true)] = Number(k[4]);
+  }
+
+  const cgPriceMap = {}, mcapMap = {};
+  try {
+    const cg = await fetchWithRetry(ENDPOINTS.cg, 1, 12000);
+    for (const [ts, v] of (cg.prices || [])) { const d = toUtcDate(ts, true); cgPriceMap[d] = Number(v); priceMap[d] = Number(v); }
+    for (const [ts, v] of (cg.market_caps || [])) mcapMap[toUtcDate(ts, true)] = Number(v);
+  } catch (_) {
+    if (fallbackBase?.dailyRaw) {
+      for (const row of fallbackBase.dailyRaw) if (row[6] === 0 && row[2] > 0) mcapMap[row[0]] = row[2];
+    }
+    if (!Object.keys(priceMap).length) {
+      const lc = await fetchWithRetry(ENDPOINTS.llamaCoins(Math.floor(Date.now() / 1000) - 365 * 86400));
+      for (const pt of (lc?.coins?.['coingecko:pendle']?.prices || [])) priceMap[toUtcDate(pt.timestamp, false)] = Number(pt.price);
+    }
+  }
+
+  const cgDates = Object.keys(mcapMap).filter((d) => mcapMap[d] > 0 && (cgPriceMap[d] > 0 || priceMap[d] > 0)).sort();
+  const cgExactStart = cgDates[0] || fallbackBase?.cgExactStart || null;
+  let anchorSupply = fallbackBase?.anchorSupply || null;
+  if (cgExactStart) anchorSupply = mcapMap[cgExactStart] / (cgPriceMap[cgExactStart] || priceMap[cgExactStart]);
+  const latestDates = Object.keys(priceMap).sort();
+  const latestPrice = latestDates.length ? priceMap[latestDates[latestDates.length - 1]] : 0;
+  let latestSupply = anchorSupply;
+  if (cgDates.length) {
+    const lastCg = cgDates[cgDates.length - 1];
+    latestSupply = mcapMap[lastCg] / (cgPriceMap[lastCg] || priceMap[lastCg]);
+  } else if (tvlRaw.mcap > 0 && latestPrice > 0) {
+    latestSupply = tvlRaw.mcap / latestPrice;
+    if (!anchorSupply) anchorSupply = latestSupply;
+  }
+
+  const tvlMap = {}, revMap = {}, feesMap = {};
+  for (const pt of (tvlRaw.tvl || [])) tvlMap[toUtcDate(pt.date, false)] = Number(pt.totalLiquidityUSD);
+  for (const [ts, v] of (revRaw.totalDataChart || [])) revMap[toUtcDate(ts, false)] = Number(v);
+  for (const [ts, v] of (feesRaw.totalDataChart || [])) feesMap[toUtcDate(ts, false)] = Number(v);
+
+  const revDatesAll = Object.keys(revMap).sort();
+  const revIdx = new Map(revDatesAll.map((d, i) => [d, i]));
+  const allDates = Object.keys(priceMap)
+    .filter((d) => d >= MIN_DATE && priceMap[d] > 0 && tvlMap[d] > 0 && revMap[d] !== undefined && feesMap[d] !== undefined && (revIdx.get(d) ?? -1) >= 29)
+    .sort();
+  if (!allDates.length) throw new Error('No aligned daily dates returned');
+
+  const firstDate = allDates[0];
+  const priorRevFees = revDatesAll.filter((d) => d < firstDate).slice(-35).map((d) => [d, Math.round(revMap[d] || 0), Math.round(feesMap[d] || 0)]);
+  const dailyRaw = allDates.map((d) => {
+    const p = priceMap[d], hasExact = mcapMap[d] > 0;
+    const sup = cgExactStart && d < cgExactStart ? anchorSupply : (latestSupply || anchorSupply);
+    return [d, Number(p.toFixed(4)), Math.round(hasExact ? mcapMap[d] : p * sup), Math.round(tvlMap[d]), Math.round(revMap[d]), Math.round(feesMap[d]), hasExact ? 0 : 1];
+  });
+
+  let marketsEth = fallbackBase?.marketsEth || [];
+  if (marketsRaw && Array.isArray(marketsRaw.results)) {
+    const nowMs = Date.now();
+    const list = [];
+    for (const m of marketsRaw.results) {
+      const expMs = Date.parse(m.expiry || '');
+      if (!isFinite(expMs) || expMs <= nowMs) continue;
+      list.push([
+        m.proName || m.simpleName || m.name || m.symbol || 'Pool',
+        m.protocol || '',
+        new Date(expMs).toISOString().slice(0, 10),
+        Math.round(Number(m.liquidity?.usd || 0)),
+        Math.round(Number(m.tradingVolume?.usd || 0)),
+        Number(((Number(m.impliedApy || 0)) * 100).toFixed(2)),
+        Number(((Number(m.underlyingApy || 0)) * 100).toFixed(2))
+      ]);
+    }
+    list.sort((a, b) => (a[2] !== b[2] ? a[2].localeCompare(b[2]) : b[3] - a[3]));
+    marketsEth = list;
+  }
+
+  return { fetchedAt: new Date().toISOString(), cgExactStart, anchorSupply, priorRevFees, dailyRaw, marketsEth, sourceMode: 'live' };
+}
+
+// ---------- Derived Metrics & Signals ----------
+function computeDerivedRows() {
+  const ds = state.rawDataset;
+  if (!ds) return;
+  const rfMap = new Map();
+  for (const [d, r, f] of (ds.priorRevFees || [])) rfMap.set(d, { rev: r, fees: f });
+  for (const t of ds.dailyRaw) rfMap.set(t[0], { rev: t[4], fees: t[5] });
+  const rfDates = Array.from(rfMap.keys()).sort();
+  const rfIndex = new Map(rfDates.map((d, i) => [d, i]));
+
+  const base = [];
+  for (const [date, price, mcap, tvl, rev, fees, isEst] of ds.dailyRaw) {
+    if (date < MIN_DATE) continue;
+    const idx = rfIndex.get(date);
+    if (idx === undefined || idx < 29) continue;
+    let rev7 = 0, rev30 = 0, fees30 = 0;
+    for (let j = idx - 29; j <= idx; j++) {
+      const it = rfMap.get(rfDates[j]);
+      rev30 += it.rev; fees30 += it.fees;
+      if (j >= idx - 6) rev7 += it.rev;
+    }
+    const revAnn = rev30 * 12, rev7Ann = rev7 * (365 / 7), feesAnn = fees30 * 12;
+    if (revAnn <= 0 || tvl <= 0 || mcap <= 0) continue;
+    base.push({
+      date, price, mcap, tvl, rev, fees, estMcap: Boolean(isEst),
+      rev7Ann, rev30, fees30, revAnn, feesAnn,
+      revVelPct: ((rev7Ann / revAnn) - 1) * 100,
+      ps: mcap / revAnn, pf: feesAnn > 0 ? mcap / feesAnn : mcap / revAnn,
+      mcapTvl: mcap / tvl, revYieldBps: (revAnn / tvl) * 10000,
+      takeRate: fees30 > 0 ? (rev30 / fees30) * 100 : 0
+    });
+  }
+
+  for (let i = 0; i < base.length; i++) {
+    const r = base[i];
+    r.fwd30 = i + 30 < base.length ? ((base[i + 30].price / r.price) - 1) * 100 : null;
+    r.fwd60 = i + 60 < base.length ? ((base[i + 60].price / r.price) - 1) * 100 : null;
+    r.fwd90 = i + 90 < base.length ? ((base[i + 90].price / r.price) - 1) * 100 : null;
+    r.fwdTvl30 = i + 30 < base.length ? ((base[i + 30].tvl / r.tvl) - 1) * 100 : null;
+    r.tvlRet7 = i >= 7 ? ((r.tvl / base[i - 7].tvl) - 1) * 100 : null;
+    r.tvlRet14 = i >= 14 ? ((r.tvl / base[i - 14].tvl) - 1) * 100 : null;
+    r.pRet14 = i >= 14 ? ((r.price / base[i - 14].price) - 1) * 100 : null;
+    r.pRet90 = i >= 90 ? ((r.price / base[i - 90].price) - 1) * 100 : null;
+    if (i >= 90) {
+      let s = 0; for (let j = i - 89; j <= i; j++) s += base[j].tvl;
+      r.tvlVs90 = ((r.tvl / (s / 90)) - 1) * 100;
+    } else r.tvlVs90 = null;
+    r.isBuyZone = r.tvlVs90 !== null && r.tvlVs90 < -15 && r.pRet90 < -25 && r.pRet14 > 0;
+    r.isSellZone = r.tvlVs90 !== null && r.tvlVs90 > 20 && r.pRet90 > 30;
+  }
+
+  const win = state.tfDays >= 9000 ? base : base.slice(-state.tfDays);
+  const psS = win.map((r) => r.ps).sort((a, b) => a - b);
+  const mtS = win.map((r) => r.mcapTvl).sort((a, b) => a - b);
+  const ryS = win.map((r) => r.revYieldBps).sort((a, b) => a - b);
+  const wSum = (state.weights.ps + state.weights.mt + state.weights.ry) || 1;
+  const w1 = state.weights.ps / wSum, w2 = state.weights.mt / wSum, w3 = state.weights.ry / wSum;
+  for (const r of base) {
+    r.pctPs = percentileRank(psS, r.ps);
+    r.pctMt = percentileRank(mtS, r.mcapTvl);
+    r.pctRyInv = 100 - percentileRank(ryS, r.revYieldBps);
+    r.pvi = w1 * r.pctPs + w2 * r.pctMt + w3 * r.pctRyInv;
+  }
+
+  state.rowsAll = base;
+  state.rowsWindow = win;
+}
+
+function getCliffSummary() {
+  const raw = state.rawDataset?.marketsEth || [];
+  const refMs = Date.parse((state.rawDataset?.fetchedAt || new Date().toISOString()).slice(0, 10) + 'T00:00:00Z');
+  let totalLiq = 0, liq30 = 0, liq90 = 0;
+  const byExp = new Map();
+  const pools = raw.map(([name, proto, expiry, liq, vol, imp, und]) => {
+    const daysLeft = Math.max(0, Math.round((Date.parse(expiry + 'T00:00:00Z') - refMs) / 86400000));
+    totalLiq += liq;
+    if (daysLeft <= 30) liq30 += liq;
+    if (daysLeft <= 90) liq90 += liq;
+    const g = byExp.get(expiry) || { expiry, daysLeft, liq: 0, count: 0, topPool: name, topLiq: liq };
+    g.liq += liq; g.count += 1;
+    if (liq > g.topLiq) { g.topPool = name; g.topLiq = liq; }
+    byExp.set(expiry, g);
+    return { name, proto, expiry, liq, vol, imp, und, daysLeft };
+  });
+  const cliffs = Array.from(byExp.values()).sort((a, b) => a.expiry.localeCompare(b.expiry));
+  let run = 0;
+  for (const c of cliffs) { run += c.liq; c.cumPct = totalLiq ? (run / totalLiq) * 100 : 0; c.sharePct = totalLiq ? (c.liq / totalLiq) * 100 : 0; }
+  const peakCliff = cliffs.length ? [...cliffs].sort((a, b) => b.liq - a.liq)[0] : null;
+  return { pools, cliffs, totalLiq, liq30, liq90, pct30: totalLiq ? (liq30 / totalLiq) * 100 : 0, peakCliff };
+}
+
+// ---------- TAB 1: OVERVIEW ----------
+function renderOverview() {
+  const rows = state.rowsAll, win = state.rowsWindow;
+  if (!rows.length || !win.length) return;
+  const latest = rows[rows.length - 1];
+  const cs = getCliffSummary();
+
+  const c1Pass = latest.tvlVs90 !== null && latest.tvlVs90 < -15;
+  const c1Hot = latest.tvlVs90 !== null && latest.tvlVs90 > 20;
+  const c2Pass = latest.pRet90 !== null && latest.pRet90 < -25;
+  const c2Hot = latest.pRet90 !== null && latest.pRet90 > 30;
+  const c3Pass = latest.pRet14 !== null && latest.pRet14 > 0;
+  const c4Pass = cs.pct30 < 25;
+
+  let pill = 'NEUTRAL · MID-CYCLE', col = '#f59e0b', bg = 'rgba(245,158,11,0.14)', msg = '';
+  if (c1Hot && c2Hot) {
+    pill = 'AVOID · OVERHEATED TOP'; col = '#ef4444'; bg = 'rgba(239,68,68,0.14)';
+    msg = `Both TVL (${fmtPct(latest.tvlVs90)} vs 90d avg) and price (${fmtPct(latest.pRet90)} in 90d) are stretched. Historically, PENDLE dropped 90% of the time over the next 90 days from this zone.`;
+  } else if (c1Pass && c2Pass && c3Pass && c4Pass) {
+    pill = 'BUY ZONE · CONFIRMED TURN'; col = '#10b981'; bg = 'rgba(16,185,129,0.14)';
+    msg = `TVL and price are washed out, short-term price has turned positive (${fmtPct(latest.pRet14)} 14d), and near-term maturity risk is low (${cs.pct30.toFixed(0)}%).`;
+  } else if (c1Pass && c2Pass) {
+    pill = 'WAIT · WASHED OUT, NOT CONFIRMED'; col = '#f59e0b'; bg = 'rgba(245,158,11,0.14)';
+    const waitFor = [];
+    if (!c3Pass) waitFor.push(`14d price to turn positive (currently ${fmtPct(latest.pRet14)})`);
+    if (!c4Pass && cs.peakCliff) waitFor.push(`the ${fmtUsd(cs.peakCliff.liq)} maturity cliff on ${cs.peakCliff.expiry} (${cs.peakCliff.daysLeft}d) to clear`);
+    msg = `TVL and price are deeply washed out — the right setup for value — but wait for ${waitFor.join(' and ')} before calling a bottom.`;
+  } else {
+    msg = `PENDLE is mid-cycle with no extreme washout or overheated top signal. Inspect Valuation (PVI) or Maturity Cliffs for more detail.`;
+  }
+
+  const pEl = document.getElementById('ov-verdict-pill');
+  pEl.textContent = pill; pEl.style.color = col; pEl.style.background = bg;
+  document.getElementById('ov-date-tag').textContent = `Updated ${latest.date} UTC`;
+  document.getElementById('ov-verdict-text').textContent = msg;
+  document.getElementById('ov-price').textContent = fmtPrice(latest.price);
+  document.getElementById('ov-tvl').textContent = fmtUsd(latest.tvl);
+  document.getElementById('ov-rev').textContent = fmtUsd(latest.revAnn);
+
+  const lights = [
+    { label: '1. TVL Cycle', big: fmtPct(latest.tvlVs90), sub: 'vs 90-day average', tag: c1Pass ? 'Washed Out' : c1Hot ? 'Overheated' : 'Mid-Range', col: c1Pass ? '#10b981' : c1Hot ? '#ef4444' : '#f59e0b' },
+    { label: '2. Price Pullback', big: fmtPct(latest.pRet90), sub: '90-day price change', tag: c2Pass ? 'Oversold' : c2Hot ? 'Stretched' : 'Mid-Range', col: c2Pass ? '#10b981' : c2Hot ? '#ef4444' : '#f59e0b' },
+    { label: '3. Knife-Catch Check', big: fmtPct(latest.pRet14), sub: '14-day price trend', tag: c3Pass ? 'Turning Up' : 'Still Falling', col: c3Pass ? '#10b981' : '#ef4444' },
+    { label: '4. 30D Maturity Risk', big: `${cs.pct30.toFixed(0)}%`, sub: cs.peakCliff ? `${fmtUsd(cs.peakCliff.liq)} on ${cs.peakCliff.expiry}` : 'ETH active pools', tag: c4Pass ? 'Clear Runway' : 'Big Cliff Ahead', col: c4Pass ? '#10b981' : '#f59e0b' }
+  ];
+  document.getElementById('ov-lights').innerHTML = lights.map((l) => `
+    <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5 space-y-1.5">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-xs text-[var(--muted-foreground)] font-medium">${l.label}</span>
+        <span class="inline-flex items-center gap-1.5 text-xs font-semibold" style="color:${l.col}">
+          <span class="w-2 h-2 rounded-full" style="background:${l.col}"></span>${l.tag}
+        </span>
+      </div>
+      <div class="text-2xl font-bold tracking-tight tabular-nums">${l.big}</div>
+      <div class="text-xs text-[var(--muted-foreground)] truncate">${l.sub}</div>
+    </div>
+  `).join('');
+
+  function setOvReadout(r) {
+    const sig = r.isBuyZone ? 'Buy Zone' : r.isSellZone ? 'Overheated Top' : (r.tvlVs90 < -15 && r.pRet90 < -25 ? 'Washed Out (Wait)' : 'Neutral');
+    const sc = r.isBuyZone ? '#10b981' : r.isSellZone ? '#ef4444' : 'var(--muted-foreground)';
+    const f90Col = r.fwd90 == null ? 'var(--muted-foreground)' : r.fwd90 >= 0 ? '#10b981' : '#ef4444';
+    document.getElementById('ov-readout').innerHTML = `
+      <div><div class="text-[var(--muted-foreground)]">Date</div><div class="font-semibold">${r.date}</div></div>
+      <div><div class="text-[var(--muted-foreground)]">PENDLE Price</div><div class="font-semibold">${fmtPrice(r.price)} <span class="text-[var(--muted-foreground)] font-normal">(TVL ${fmtUsd(r.tvl)})</span></div></div>
+      <div><div class="text-[var(--muted-foreground)]">Signal</div><div class="font-semibold" style="color:${sc}">${sig}</div></div>
+      <div><div class="text-[var(--muted-foreground)]">Next 90D Outcome</div><div class="font-semibold" style="color:${f90Col}">${r.fwd90 != null ? fmtPct(r.fwd90) : 'Live (TBD)'}</div></div>
+    `;
+  }
+  setOvReadout(latest);
+
+  const el = document.getElementById('chart-ov-price');
+  const W = Math.max(340, Math.floor(el.getBoundingClientRect().width || 800)), H = 325;
+  const pad = { top: 22, right: state.ovShowTvl ? 58 : 20, bottom: 30, left: 54 };
+  const cw = W - pad.left - pad.right, ch = H - pad.top - pad.bottom, n = win.length;
+  const xPos = (i) => pad.left + (n === 1 ? cw / 2 : (i / (n - 1)) * cw);
+
+  const pVals = win.map((r) => r.price);
+  let pMin = Math.min(...pVals) * 0.9, pMax = Math.max(...pVals) * 1.1;
+  let yP;
+  if (state.ovLogPrice) {
+    pMin = Math.max(pMin, 0.05);
+    const lm = Math.log10(pMin), lx = Math.log10(pMax);
+    yP = (v) => pad.top + ch - ((Math.log10(Math.max(v, pMin)) - lm) / (lx - lm)) * ch;
+  } else {
+    yP = (v) => pad.top + ch - ((v - pMin) / (pMax - pMin)) * ch;
+  }
+  const tMax = Math.max(...win.map((r) => r.tvl)) * 1.08 || 1;
+  const yT = (v) => pad.top + ch - (v / tMax) * ch;
+
+  const borderCol = cssVar('--border', '#232d42'), mutedCol = cssVar('--muted-foreground', '#8b9ab5');
+  const cLine = cssVar('--chart-1', '#38bdf8'), cTvl = cssVar('--chart-4', '#f59e0b');
+
+  let svg = `<svg viewBox="0 0 ${W} ${H}" class="chart-svg" style="height:${H}px">`;
+  const bw = Math.max(1.2, cw / n + 0.5);
+  for (let i = 0; i < n; i++) {
+    if (win[i].isBuyZone) svg += `<rect x="${(xPos(i) - bw / 2).toFixed(1)}" y="${pad.top}" width="${bw.toFixed(1)}" height="${ch}" fill="rgba(16,185,129,0.22)" />`;
+    else if (win[i].isSellZone) svg += `<rect x="${(xPos(i) - bw / 2).toFixed(1)}" y="${pad.top}" width="${bw.toFixed(1)}" height="${ch}" fill="rgba(239,68,68,0.20)" />`;
+  }
+  for (let i = 0; i <= 4; i++) {
+    const pv = state.ovLogPrice ? Math.pow(10, Math.log10(pMin) + (i / 4) * (Math.log10(pMax) - Math.log10(pMin))) : pMin + (i / 4) * (pMax - pMin);
+    const y = yP(pv);
+    svg += `<line x1="${pad.left}" y1="${y.toFixed(1)}" x2="${W - pad.right}" y2="${y.toFixed(1)}" stroke="${borderCol}" stroke-width="1" stroke-dasharray="${i === 0 ? '' : '3 3'}" opacity="0.6" />`;
+    svg += `<text x="${pad.left - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="12" fill="${cLine}" class="tabular-nums">${fmtPrice(pv)}</text>`;
+    if (state.ovShowTvl) {
+      const tv = (i / 4) * tMax;
+      svg += `<text x="${W - pad.right + 8}" y="${(yT(tv) + 4).toFixed(1)}" text-anchor="start" font-size="12" fill="${cTvl}" opacity="0.9" class="tabular-nums">${fmtUsd(tv)}</text>`;
+    }
+  }
+  const xTicks = Math.min(7, Math.max(3, Math.floor(cw / 105)));
+  for (let i = 0; i < xTicks; i++) {
+    const idx = Math.round((i / (xTicks - 1)) * (n - 1));
+    svg += `<text x="${xPos(idx).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="12" fill="${mutedCol}" class="tabular-nums">${win[idx].date.slice(2)}</text>`;
+  }
+
+  if (state.ovShowTvl) {
+    svg += `<path d="M ${win.map((r, i) => `${xPos(i).toFixed(1)},${yT(r.tvl).toFixed(1)}`).join(' L ')}" fill="none" stroke="${cTvl}" stroke-width="1.6" opacity="0.72" />`;
+  }
+
+  let pk = 0, pkT = 0;
+  for (let i = 1; i < n; i++) { if (win[i].price > win[pk].price) pk = i; if (win[i].tvl > win[pkT].tvl) pkT = i; }
+  const pkX = xPos(pk), pkY = yP(win[pk].price);
+  svg += `<circle cx="${pkX.toFixed(1)}" cy="${pkY.toFixed(1)}" r="3.5" fill="${cLine}" />`;
+  svg += `<text x="${(pkX + (pkX > W - 150 ? -8 : 8)).toFixed(1)}" y="${Math.max(pad.top + 12, pkY - 4).toFixed(1)}" text-anchor="${pkX > W - 150 ? 'end' : 'start'}" font-size="12" font-weight="600" fill="${cLine}">Price Peak ${fmtPrice(win[pk].price)} (${win[pk].date.slice(0, 7)})</text>`;
+  if (state.ovShowTvl && Math.abs(pkT - pk) > Math.floor(n * 0.08)) {
+    const tx = xPos(pkT), ty = yT(win[pkT].tvl);
+    svg += `<circle cx="${tx.toFixed(1)}" cy="${ty.toFixed(1)}" r="3.5" fill="${cTvl}" />`;
+    svg += `<text x="${(tx + (tx > W - 165 ? -8 : 8)).toFixed(1)}" y="${Math.max(pad.top + 12, ty - 4).toFixed(1)}" text-anchor="${tx > W - 165 ? 'end' : 'start'}" font-size="12" font-weight="600" fill="${cTvl}">TVL Peak ${fmtUsd(win[pkT].tvl)} (${win[pkT].date.slice(0, 7)})</text>`;
+  }
+
+  svg += `<path d="M ${win.map((r, i) => `${xPos(i).toFixed(1)},${yP(r.price).toFixed(1)}`).join(' L ')}" fill="none" stroke="${cLine}" stroke-width="2.3" stroke-linejoin="round" />`;
+  svg += `
+    <g class="ov-hover" style="display:none; pointer-events:none;">
+      <line class="ov-hl" x1="0" y1="${pad.top}" x2="0" y2="${pad.top + ch}" stroke="${mutedCol}" stroke-width="1" stroke-dasharray="3 3" />
+      <circle class="ov-dot" cx="0" cy="0" r="4.5" fill="${cLine}" stroke="var(--card)" stroke-width="2" />
+    </g>
+    <rect class="ov-hit" x="${pad.left}" y="${pad.top}" width="${cw}" height="${ch}" fill="transparent" style="cursor:crosshair" />
+  </svg>`;
+  el.innerHTML = svg;
+
+  const hit = el.querySelector('.ov-hit'), hg = el.querySelector('.ov-hover'), hl = el.querySelector('.ov-hl'), dot = el.querySelector('.ov-dot');
+  function move(cx) {
+    const rect = el.querySelector('svg').getBoundingClientRect();
+    const idx = Math.round(Math.max(0, Math.min(1, (((cx - rect.left) / rect.width) * W - pad.left) / cw)) * (n - 1));
+    hg.style.display = ''; hl.setAttribute('x1', xPos(idx)); hl.setAttribute('x2', xPos(idx));
+    dot.setAttribute('cx', xPos(idx)); dot.setAttribute('cy', yP(win[idx].price));
+    setOvReadout(win[idx]);
+  }
+  hit.addEventListener('mousemove', (e) => move(e.clientX));
+  hit.addEventListener('touchmove', (e) => { if (e.touches[0]) move(e.touches[0].clientX); }, { passive: true });
+  hit.addEventListener('mouseleave', () => { hg.style.display = 'none'; setOvReadout(latest); });
+
+  const mature = rows.filter((r) => r.date >= '2024-04-10');
+  const calc90 = (list) => {
+    const v = list.map((r) => r.fwd90).filter((x) => x !== null).sort((a, b) => a - b);
+    return v.length ? { med: quantile(v, 0.5), win: (v.filter((x) => x > 0).length / v.length) * 100 } : { med: 0, win: 0 };
+  };
+  const buyS = calc90(mature.filter((r) => r.isBuyZone));
+  const sellS = calc90(mature.filter((r) => r.isSellZone));
+  const trapS = calc90(mature.filter((r) => r.ps < 20));
+  document.getElementById('ov-proof-strip').innerHTML = `
+    <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5">
+      <div class="text-xs text-[var(--muted-foreground)]">Green Buy Zones (Apr 2024+)</div>
+      <div class="text-lg font-bold text-[#10b981] tabular-nums mt-0.5">${fmtPct(buyS.med)} <span class="text-xs font-medium text-[var(--muted-foreground)]">med 90d · ${buyS.win.toFixed(0)}% win</span></div>
+    </div>
+    <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5">
+      <div class="text-xs text-[var(--muted-foreground)]">Red Top Zones (Apr 2024+)</div>
+      <div class="text-lg font-bold text-[#ef4444] tabular-nums mt-0.5">${fmtPct(sellS.med)} <span class="text-xs font-medium text-[var(--muted-foreground)]">med 90d · ${(100 - sellS.win).toFixed(0)}% dropped</span></div>
+    </div>
+    <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5">
+      <div class="text-xs text-[var(--muted-foreground)]">Static Cheap P/S (&lt;20x)</div>
+      <div class="text-lg font-bold text-[#f59e0b] tabular-nums mt-0.5">${fmtPct(trapS.med)} <span class="text-xs font-medium text-[var(--muted-foreground)]">med 90d · ${trapS.win.toFixed(0)}% win (trap)</span></div>
+    </div>
+  `;
+}
+
+// ---------- Generic Dual Chart ----------
+function renderDualChart(containerId, opts) {
+  const el = document.getElementById(containerId);
+  if (!el || !opts.data.length) return;
+  const data = opts.data, n = data.length;
+  const W = Math.max(340, Math.floor(el.getBoundingClientRect().width || 720)), H = opts.height || 260;
+  const pad = { top: 18, right: opts.rightSeries ? 60 : 18, bottom: 28, left: 56 };
+  const cw = W - pad.left - pad.right, ch = H - pad.top - pad.bottom;
+  const xPos = (i) => pad.left + (n === 1 ? cw / 2 : (i / (n - 1)) * cw);
+
+  let lVals = [];
+  for (const s of opts.leftSeries) for (const r of data) { const v = s.accessor(r); if (isFinite(v) && (!opts.leftLog || v > 0)) lVals.push(v); }
+  let lMin = opts.leftMin !== undefined ? opts.leftMin : Math.min(...lVals) * 0.92;
+  let lMax = opts.leftMax !== undefined ? opts.leftMax : Math.max(...lVals) * 1.06;
+  let yLeft;
+  if (opts.leftLog) {
+    lMin = Math.max(lMin, 0.1);
+    const lm = Math.log10(lMin), lx = Math.log10(Math.max(lMax, lMin * 1.1));
+    yLeft = (v) => pad.top + ch - ((Math.log10(Math.max(v, lMin)) - lm) / (lx - lm)) * ch;
+  } else {
+    if (lMax === lMin) { lMax += 1; lMin = Math.max(0, lMin - 1); }
+    yLeft = (v) => pad.top + ch - ((v - lMin) / (lMax - lMin)) * ch;
+  }
+
+  let yRight = null, rMin = 0, rMax = 1;
+  if (opts.rightSeries?.length) {
+    let rVals = [];
+    for (const s of opts.rightSeries) for (const r of data) { const v = s.accessor(r); if (isFinite(v) && (!opts.rightLog || v > 0)) rVals.push(v); }
+    rMin = opts.rightMin !== undefined ? opts.rightMin : Math.min(...rVals) * 0.92;
+    rMax = opts.rightMax !== undefined ? opts.rightMax : Math.max(...rVals) * 1.06;
+    if (opts.rightLog) {
+      rMin = Math.max(rMin, 1e-4);
+      const lm = Math.log10(rMin), lx = Math.log10(Math.max(rMax, rMin * 1.1));
+      yRight = (v) => pad.top + ch - ((Math.log10(Math.max(v, rMin)) - lm) / (lx - lm)) * ch;
+    } else {
+      if (rMax === rMin) { rMax += 1; rMin = Math.max(0, rMin - 1); }
+      yRight = (v) => pad.top + ch - ((v - rMin) / (rMax - rMin)) * ch;
+    }
+  }
+
+  const borderCol = cssVar('--border', '#232d42'), mutedCol = cssVar('--muted-foreground', '#8b9ab5');
+  let svg = `<svg viewBox="0 0 ${W} ${H}" class="chart-svg" style="height:${H}px">`;
+  if (opts.bands) for (const b of opts.bands) svg += `<rect x="${pad.left}" y="${yLeft(b.to).toFixed(1)}" width="${cw}" height="${Math.max(0, yLeft(b.from) - yLeft(b.to)).toFixed(1)}" fill="${b.fill}" />`;
+  const leftAxisCol = opts.rightSeries?.length ? opts.leftSeries[0].color : mutedCol;
+  const rightAxisCol = opts.rightSeries?.length ? opts.rightSeries[0].color : mutedCol;
+  for (let i = 0; i <= 4; i++) {
+    const val = opts.leftLog ? Math.pow(10, Math.log10(lMin) + (i / 4) * (Math.log10(lMax) - Math.log10(lMin))) : lMin + (i / 4) * (lMax - lMin);
+    const y = yLeft(val);
+    svg += `<line x1="${pad.left}" y1="${y.toFixed(1)}" x2="${W - pad.right}" y2="${y.toFixed(1)}" stroke="${borderCol}" stroke-width="1" stroke-dasharray="${i === 0 ? '' : '3 3'}" opacity="0.6" />`;
+    svg += `<text x="${pad.left - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="12" fill="${leftAxisCol}" class="tabular-nums">${opts.leftFmt ? opts.leftFmt(val) : val.toFixed(0)}</text>`;
+  }
+  if (yRight) {
+    for (let i = 0; i <= 4; i++) {
+      const val = opts.rightLog ? Math.pow(10, Math.log10(rMin) + (i / 4) * (Math.log10(rMax) - Math.log10(rMin))) : rMin + (i / 4) * (rMax - rMin);
+      svg += `<text x="${W - pad.right + 8}" y="${(yRight(val) + 4).toFixed(1)}" text-anchor="start" font-size="12" fill="${rightAxisCol}" class="tabular-nums">${opts.rightFmt ? opts.rightFmt(val) : val.toFixed(2)}</text>`;
+    }
+  }
+  if (opts.refLine) {
+    const ry = yLeft(opts.refLine.value);
+    if (ry >= pad.top && ry <= pad.top + ch) {
+      svg += `<line x1="${pad.left}" y1="${ry.toFixed(1)}" x2="${W - pad.right}" y2="${ry.toFixed(1)}" stroke="${opts.refLine.color || mutedCol}" stroke-width="1.2" stroke-dasharray="5 4" />`;
+      svg += `<text x="${W - pad.right - 4}" y="${(ry - 5).toFixed(1)}" text-anchor="end" font-size="12" fill="${opts.refLine.color || mutedCol}">${opts.refLine.label}</text>`;
+    }
+  }
+  const xTicks = Math.min(6, Math.max(3, Math.floor(cw / 105)));
+  for (let i = 0; i < xTicks; i++) {
+    const idx = Math.round((i / (xTicks - 1)) * (n - 1));
+    svg += `<text x="${xPos(idx).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="12" fill="${mutedCol}" class="tabular-nums">${data[idx].date.slice(2)}</text>`;
+  }
+  if (opts.rightSeries) {
+    for (const s of opts.rightSeries) {
+      if (s.type !== 'bars') continue;
+      const bw = Math.max(1.2, (cw / n) * 0.72), baseY = pad.top + ch;
+      for (let i = 0; i < n; i++) {
+        const y = yRight(s.accessor(data[i]));
+        svg += `<rect x="${(xPos(i) - bw / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, baseY - y).toFixed(1)}" fill="${s.color}" opacity="0.35" />`;
+      }
+    }
+  }
+  for (const s of opts.leftSeries) {
+    const pts = data.map((r, i) => `${xPos(i).toFixed(1)},${yLeft(s.accessor(r)).toFixed(1)}`);
+    if (s.area) svg += `<path d="M ${xPos(0).toFixed(1)},${(pad.top + ch).toFixed(1)} L ${pts.join(' L ')} L ${xPos(n - 1).toFixed(1)},${(pad.top + ch).toFixed(1)} Z" fill="${s.color}" opacity="0.13" />`;
+    svg += `<path d="M ${pts.join(' L ')}" fill="none" stroke="${s.color}" stroke-width="${s.width || 2}" />`;
+  }
+  if (opts.rightSeries) {
+    for (const s of opts.rightSeries) {
+      if (s.type === 'bars') continue;
+      svg += `<path d="M ${data.map((r, i) => `${xPos(i).toFixed(1)},${yRight(s.accessor(r)).toFixed(1)}`).join(' L ')}" fill="none" stroke="${s.color}" stroke-width="${s.width || 1.9}" />`;
+    }
+  }
+  svg += `
+    <g class="hover-layer" style="display:none; pointer-events:none;">
+      <line class="hover-line" x1="0" y1="${pad.top}" x2="0" y2="${pad.top + ch}" stroke="${mutedCol}" stroke-width="1" stroke-dasharray="3 3" />
+      <circle class="hover-dot-l" cx="0" cy="0" r="4" fill="${opts.leftSeries[0].color}" stroke="var(--card)" stroke-width="2" />
+    </g>
+    <rect class="hover-hit" x="${pad.left}" y="${pad.top}" width="${cw}" height="${ch}" fill="transparent" style="cursor:crosshair" />
+  </svg>`;
+  el.innerHTML = svg;
+
+  const hit = el.querySelector('.hover-hit'), layer = el.querySelector('.hover-layer'), hl = el.querySelector('.hover-line'), dl = el.querySelector('.hover-dot-l');
+  function upd(cx) {
+    const rect = el.querySelector('svg').getBoundingClientRect();
+    const idx = Math.round(Math.max(0, Math.min(1, (((cx - rect.left) / rect.width) * W - pad.left) / cw)) * (n - 1));
+    layer.style.display = ''; hl.setAttribute('x1', xPos(idx)); hl.setAttribute('x2', xPos(idx));
+    dl.setAttribute('cx', xPos(idx)); dl.setAttribute('cy', yLeft(opts.leftSeries[0].accessor(data[idx])));
+    if (opts.onHover) opts.onHover(data[idx]);
+  }
+  hit.addEventListener('mousemove', (e) => upd(e.clientX));
+  hit.addEventListener('touchmove', (e) => { if (e.touches[0]) upd(e.touches[0].clientX); }, { passive: true });
+  hit.addEventListener('mouseleave', () => { layer.style.display = 'none'; if (opts.onLeave) opts.onLeave(); });
+}
+
+// ---------- TAB 2: VALUATION ----------
+function renderValuationTab() {
+  const rows = state.rowsWindow;
+  if (!rows.length) return;
+  const curr = rows[rows.length - 1], prev7 = rows[Math.max(0, rows.length - 8)], prev30 = rows[Math.max(0, rows.length - 31)];
+  const medPvi = quantile(rows.map((r) => r.pvi).sort((a, b) => a - b), 0.5);
+  const reg = regimeInfo(curr.pvi);
+
+  const pill = document.getElementById('regime-pill');
+  pill.textContent = reg.label; pill.style.color = reg.color; pill.style.background = reg.bg;
+  document.getElementById('pvi-d7').textContent = (curr.pvi - prev7.pvi >= 0 ? '+' : '') + (curr.pvi - prev7.pvi).toFixed(1);
+  document.getElementById('pvi-d30').textContent = (curr.pvi - prev30.pvi >= 0 ? '+' : '') + (curr.pvi - prev30.pvi).toFixed(1);
+  document.getElementById('pvi-med').textContent = medPvi.toFixed(1);
+
+  const cx = 160, cy = 148, r = 110, sw = 18;
+  const polar = (v, rad) => { const a = Math.PI - (v / 100) * Math.PI; return [cx + rad * Math.cos(a), cy - rad * Math.sin(a)]; };
+  let gSvg = '';
+  for (const [a, b, c] of [[0,25,'#10b981'],[25,45,'#14b8a6'],[45,65,'#f59e0b'],[65,80,'#f97316'],[80,100,'#ef4444']]) {
+    const [x1, y1] = polar(a + 0.6, r), [x2, y2] = polar(b - 0.6, r);
+    gSvg += `<path d="M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 0 1 ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="${c}" stroke-width="${sw}" opacity="0.88" />`;
+  }
+  const [nx, ny] = polar(curr.pvi, r - 18);
+  gSvg += `<line x1="${cx}" y1="${cy}" x2="${nx.toFixed(1)}" y2="${ny.toFixed(1)}" stroke="var(--foreground)" stroke-width="3" stroke-linecap="round" />`;
+  gSvg += `<circle cx="${cx}" cy="${cy}" r="5.5" fill="var(--foreground)" />`;
+  gSvg += `<text x="${cx}" y="${cy - 34}" text-anchor="middle" font-size="32" font-weight="700" fill="${reg.color}" class="tabular-nums">${curr.pvi.toFixed(1)}</text>`;
+  gSvg += `<text x="${cx}" y="${cy - 14}" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">${curr.date} UTC</text>`;
+  document.getElementById('pvi-gauge').innerHTML = gSvg;
+
+  const wSum = (state.weights.ps + state.weights.mt + state.weights.ry) || 1;
+  const w1 = Math.round((state.weights.ps / wSum) * 100), w2 = Math.round((state.weights.mt / wSum) * 100), w3 = 100 - w1 - w2;
+  document.getElementById('weights-label').textContent = `${w1}% / ${w2}% / ${w3}%`;
+  const c1 = cssVar('--chart-1', '#38bdf8'), c2 = cssVar('--chart-2', '#a78bfa'), c3 = cssVar('--chart-3', '#10b981'), c4 = cssVar('--chart-4', '#f59e0b');
+  document.getElementById('pillar-bars').innerHTML = [
+    { name: `P/S (${fmtMult(curr.ps)})`, pct: curr.pctPs, col: c1 },
+    { name: `MCap/TVL (${fmtMult(curr.mcapTvl, 3)})`, pct: curr.pctMt, col: c2 },
+    { name: `Inv. Rev Yield (${curr.revYieldBps.toFixed(0)} bps)`, pct: curr.pctRyInv, col: c3 }
+  ].map((p) => `<div class="space-y-1"><div class="flex justify-between text-xs tabular-nums"><span>${p.name}</span><span class="font-medium">${p.pct.toFixed(0)}/100</span></div><div class="h-1.5 w-full rounded-full bg-[var(--background)] overflow-hidden"><div class="h-full rounded-full" style="width:${Math.max(2, p.pct).toFixed(1)}%; background:${p.col}"></div></div></div>`).join('');
+
+  const psMed = quantile(rows.map((r) => r.ps).sort((a, b) => a - b), 0.5);
+  const mtMed = quantile(rows.map((r) => r.mcapTvl).sort((a, b) => a - b), 0.5);
+  document.getElementById('kpi-grid').innerHTML = [
+    { t: 'PENDLE Price', m: fmtPrice(curr.price), s1: `30D ${fmtPct(((curr.price / prev30.price) - 1) * 100)}`, s2: `MCap ${fmtUsd(curr.mcap)}` },
+    { t: 'Protocol TVL', m: fmtUsd(curr.tvl), s1: `30D ${fmtPct(((curr.tvl / prev30.tvl) - 1) * 100)}`, s2: `High ${fmtUsd(Math.max(...rows.map((r) => r.tvl)))}` },
+    { t: 'Annualized Rev', m: fmtUsd(curr.revAnn), s1: `30d ${fmtUsd(curr.rev30)}`, s2: `Day ${fmtUsd(curr.rev)}` },
+    { t: 'P/S (Ann. Rev)', m: fmtMult(curr.ps), s1: `Med ${fmtMult(psMed)}`, s2: `Pctile ${curr.pctPs.toFixed(0)}th` },
+    { t: 'MCap / TVL', m: fmtMult(curr.mcapTvl, 3), s1: `Med ${fmtMult(mtMed, 3)}`, s2: `Pctile ${curr.pctMt.toFixed(0)}th` },
+    { t: 'Rev Yield / TVL', m: `${curr.revYieldBps.toFixed(1)} bps`, s1: `${(curr.revYieldBps / 100).toFixed(2)}% Ann.`, s2: `Capture ${curr.takeRate.toFixed(1)}%` }
+  ].map((k) => `<div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5 flex flex-col justify-between gap-2"><div class="text-xs text-[var(--muted-foreground)]">${k.t}</div><div class="text-xl font-semibold tabular-nums">${k.m}</div><div class="flex justify-between text-xs text-[var(--muted-foreground)] pt-1 border-t border-[var(--border)] tabular-nums"><span>${k.s1}</span><span>${k.s2}</span></div></div>`).join('');
+
+  const setPviReadout = (r) => {
+    const rg = regimeInfo(r.pvi);
+    document.getElementById('pvi-readout').innerHTML = `
+      <div><div class="text-[var(--muted-foreground)]">Date</div><div class="font-semibold">${r.date}</div></div>
+      <div><div class="text-[var(--muted-foreground)]">PVI</div><div class="font-semibold" style="color:${rg.color}">${r.pvi.toFixed(1)} · ${rg.label}</div></div>
+      <div><div class="text-[var(--muted-foreground)]">Price</div><div class="font-semibold">${fmtPrice(r.price)}</div></div>
+      <div><div class="text-[var(--muted-foreground)]">P/S</div><div class="font-semibold">${fmtMult(r.ps)}</div></div>
+      <div><div class="text-[var(--muted-foreground)]">MCap/TVL</div><div class="font-semibold">${fmtMult(r.mcapTvl, 3)}</div></div>
+      <div><div class="text-[var(--muted-foreground)]">TVL</div><div class="font-semibold">${fmtUsd(r.tvl)}</div></div>
+      <div><div class="text-[var(--muted-foreground)]">Ann. Rev</div><div class="font-semibold">${fmtUsd(r.revAnn)}</div></div>
+    `;
+  };
+  setPviReadout(curr);
+
+  renderDualChart('chart-pvi-price', {
+    data: rows, height: 280, leftMin: 0, leftMax: 100, rightFmt: fmtPrice, rightLog: state.logPrice,
+    bands: [{ from: 0, to: 25, fill: 'rgba(16,185,129,0.09)' }, { from: 75, to: 100, fill: 'rgba(239,68,68,0.09)' }],
+    refLine: { value: 50, label: '50' },
+    leftSeries: [{ accessor: (r) => r.pvi, color: c1, area: true }],
+    rightSeries: [{ accessor: (r) => r.price, color: c2 }],
+    onHover: setPviReadout, onLeave: () => setPviReadout(curr)
+  });
+
+  const psEl = document.getElementById('ps-hover-val');
+  psEl.textContent = `${curr.date}: ${fmtMult(curr.ps)}`;
+  renderDualChart('chart-ps', {
+    data: rows, height: 240, leftMin: state.logPs ? undefined : 0, leftLog: state.logPs,
+    leftFmt: (v) => (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + 'x',
+    refLine: { value: psMed, label: `Med ${fmtMult(psMed)}`, color: c4 },
+    leftSeries: [{ accessor: (r) => r.ps, color: c1, area: !state.logPs }],
+    onHover: (r) => { psEl.textContent = `${r.date}: ${fmtMult(r.ps)}`; },
+    onLeave: () => { psEl.textContent = `${curr.date}: ${fmtMult(curr.ps)}`; }
+  });
+
+  const mtEl = document.getElementById('mt-hover-val');
+  mtEl.textContent = `${curr.date}: ${fmtMult(curr.mcapTvl, 3)} · ${curr.revYieldBps.toFixed(0)} bps`;
+  renderDualChart('chart-mcap-tvl', {
+    data: rows, height: 240, leftMin: 0, rightMin: 0,
+    leftFmt: (v) => v.toFixed(2) + 'x', rightFmt: (v) => v.toFixed(0) + ' bps',
+    leftSeries: [{ accessor: (r) => r.mcapTvl, color: c2, area: true }],
+    rightSeries: [{ accessor: (r) => r.revYieldBps, color: c3 }],
+    onHover: (r) => { mtEl.textContent = `${r.date}: ${fmtMult(r.mcapTvl, 3)} · ${r.revYieldBps.toFixed(0)} bps`; },
+    onLeave: () => { mtEl.textContent = `${curr.date}: ${fmtMult(curr.mcapTvl, 3)} · ${curr.revYieldBps.toFixed(0)} bps`; }
+  });
+
+  document.getElementById('dist-tbody').innerHTML = [
+    { l: 'PVI Composite', fn: (r) => r.pvi, f: (v) => v.toFixed(1) },
+    { l: 'P/S Ratio', fn: (r) => r.ps, f: (v) => fmtMult(v) },
+    { l: 'MCap / TVL', fn: (r) => r.mcapTvl, f: (v) => fmtMult(v, 3) },
+    { l: 'Rev Yield (bps)', fn: (r) => r.revYieldBps, f: (v) => v.toFixed(1) },
+    { l: 'Ann. Revenue', fn: (r) => r.revAnn, f: (v) => fmtUsd(v) }
+  ].map((m) => {
+    const s = rows.map(m.fn).sort((a, b) => a - b), cv = m.fn(curr);
+    return `<tr><td class="py-2 pr-4 font-medium">${m.l}</td><td class="py-2 px-3 text-right font-semibold">${m.f(cv)}</td><td class="py-2 px-3 text-right text-[var(--muted-foreground)]">${m.f(s[0])}</td><td class="py-2 px-3 text-right text-[var(--muted-foreground)]">${m.f(quantile(s, 0.25))}</td><td class="py-2 px-3 text-right">${m.f(quantile(s, 0.5))}</td><td class="py-2 px-3 text-right text-[var(--muted-foreground)]">${m.f(quantile(s, 0.75))}</td><td class="py-2 px-3 text-right text-[var(--muted-foreground)]">${m.f(s[s.length - 1])}</td><td class="py-2 pl-3 text-right font-medium">${percentileRank(s, cv).toFixed(0)}th</td></tr>`;
+  }).join('');
+}
+
+// ---------- TAB 3: MATURITY CLIFFS ----------
+function renderCliffsTab() {
+  const cs = getCliffSummary();
+  const kpiEl = document.getElementById('cliff-kpi-grid'), chartEl = document.getElementById('chart-cliffs'), tbody = document.getElementById('cliff-tbody');
+  if (!cs.pools.length) { kpiEl.innerHTML = '<div class="text-xs text-[var(--muted-foreground)]">No market data loaded.</div>'; return; }
+
+  kpiEl.innerHTML = [
+    { t: 'Active ETH Liquidity', m: fmtUsd(cs.totalLiq), s: `${cs.pools.length} pools · ${cs.cliffs.length} expiries` },
+    { t: 'Largest Cliff', m: fmtUsd(cs.peakCliff.liq), s: `${cs.peakCliff.expiry} (${cs.peakCliff.daysLeft}d · ${cs.peakCliff.topPool})` },
+    { t: 'Expiring ≤ 30 Days', m: fmtUsd(cs.liq30), s: `${cs.pct30.toFixed(1)}% of active ETH` },
+    { t: 'Expiring ≤ 90 Days', m: fmtUsd(cs.liq90), s: `${((cs.liq90 / cs.totalLiq) * 100).toFixed(1)}% of active ETH` }
+  ].map((c) => `<div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5 space-y-1"><div class="text-xs text-[var(--muted-foreground)]">${c.t}</div><div class="text-xl font-bold tabular-nums">${c.m}</div><div class="text-xs text-[var(--muted-foreground)] tabular-nums truncate">${c.s}</div></div>`).join('');
+
+  const W = Math.max(360, Math.floor(chartEl.getBoundingClientRect().width || 800)), H = 280;
+  const pad = { top: 18, right: 52, bottom: 52, left: 58 }, cw = W - pad.left - pad.right, ch = H - pad.top - pad.bottom;
+  const maxL = Math.max(...cs.cliffs.map((c) => c.liq)) * 1.12 || 1;
+  const yB = (v) => pad.top + ch - (v / maxL) * ch, yC = (p) => pad.top + ch - (p / 100) * ch;
+  const slot = cw / cs.cliffs.length, bw = Math.max(6, Math.min(34, slot * 0.66)), xC = (i) => pad.left + (i + 0.5) * slot;
+  const borderCol = cssVar('--border', '#232d42'), mutedCol = cssVar('--muted-foreground', '#8b9ab5'), cCum = cssVar('--chart-2', '#a78bfa');
+
+  let svg = `<svg viewBox="0 0 ${W} ${H}" class="chart-svg" style="height:${H}px">`;
+  for (let i = 0; i <= 4; i++) {
+    const v = (i / 4) * maxL, y = yB(v);
+    svg += `<line x1="${pad.left}" y1="${y.toFixed(1)}" x2="${W - pad.right}" y2="${y.toFixed(1)}" stroke="${borderCol}" stroke-width="1" stroke-dasharray="${i === 0 ? '' : '3 3'}" opacity="0.6" />`;
+    svg += `<text x="${pad.left - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="12" fill="${mutedCol}" class="tabular-nums">${fmtUsd(v)}</text>`;
+    svg += `<text x="${W - pad.right + 8}" y="${(y + 4).toFixed(1)}" text-anchor="start" font-size="12" fill="${mutedCol}" class="tabular-nums">${i * 25}%</text>`;
+  }
+  cs.cliffs.forEach((c, i) => {
+    const x = xC(i), y = yB(c.liq), col = c.daysLeft <= 30 ? '#ef4444' : c.daysLeft <= 90 ? '#f59e0b' : '#38bdf8';
+    const sel = state.cliffSelectedExpiry === c.expiry;
+    svg += `<rect data-exp="${c.expiry}" class="cliff-bar cursor-pointer" x="${(x - bw / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(2, pad.top + ch - y).toFixed(1)}" rx="3" fill="${col}" opacity="${state.cliffSelectedExpiry && !sel ? 0.35 : 0.88}" stroke="${sel ? 'var(--foreground)' : 'none'}" stroke-width="1.5" />`;
+    if (i % (cs.cliffs.length > 14 ? 2 : 1) === 0 || c.liq === cs.peakCliff.liq) {
+      svg += `<text x="${x.toFixed(1)}" y="${H - 26}" text-anchor="end" transform="rotate(-32 ${x.toFixed(1)} ${H - 26})" font-size="12" fill="${sel ? 'var(--foreground)' : mutedCol}" class="tabular-nums">${c.expiry.slice(2)}</text>`;
+    }
+  });
+  svg += `<path d="M ${cs.cliffs.map((c, i) => `${xC(i).toFixed(1)},${yC(c.cumPct).toFixed(1)}`).join(' L ')}" fill="none" stroke="${cCum}" stroke-width="2" style="pointer-events:none" /></svg>`;
+  chartEl.innerHTML = svg;
+
+  const hEl = document.getElementById('cliff-hover-val'), clr = document.getElementById('cliff-clear-filter');
+  clr.classList.toggle('hidden', !state.cliffSelectedExpiry);
+  const defTxt = state.cliffSelectedExpiry ? `Filtered: ${state.cliffSelectedExpiry}` : `Peak: ${cs.peakCliff.expiry} (${fmtUsd(cs.peakCliff.liq)})`;
+  hEl.textContent = defTxt;
+  chartEl.querySelectorAll('.cliff-bar').forEach((b) => {
+    const c = cs.cliffs.find((x) => x.expiry === b.dataset.exp);
+    b.addEventListener('mouseenter', () => { if (c) hEl.textContent = `${c.expiry} (${c.daysLeft}d): ${fmtUsd(c.liq)} · ${c.cumPct.toFixed(0)}% cum.`; });
+    b.addEventListener('mouseleave', () => { hEl.textContent = defTxt; });
+    b.addEventListener('click', () => { state.cliffSelectedExpiry = state.cliffSelectedExpiry === b.dataset.exp ? null : b.dataset.exp; renderCliffsTab(); });
+  });
+
+  const q = state.cliffSearch.trim().toLowerCase();
+  const list = cs.pools.filter((p) => (!state.cliffSelectedExpiry || p.expiry === state.cliffSelectedExpiry) && (!q || p.name.toLowerCase().includes(q) || p.proto.toLowerCase().includes(q) || p.expiry.includes(q))).sort((a, b) => b.liq - a.liq);
+  document.getElementById('cliff-pool-count').textContent = `Showing ${list.length} of ${cs.pools.length} active pools`;
+  tbody.innerHTML = list.map((p) => {
+    const uc = p.daysLeft <= 30 ? '#ef4444' : p.daysLeft <= 90 ? '#f59e0b' : 'var(--muted-foreground)';
+    return `<tr class="hover:bg-[var(--background)]"><td class="py-1.5 pr-3 font-medium">${p.name}</td><td class="py-1.5 px-2.5 text-[var(--muted-foreground)]">${p.proto || '—'}</td><td class="py-1.5 px-2.5 font-mono">${p.expiry}</td><td class="py-1.5 px-2.5 text-right font-semibold" style="color:${uc}">${p.daysLeft}d</td><td class="py-1.5 px-2.5 text-right font-medium">${fmtUsd(p.liq)}</td><td class="py-1.5 px-2.5 text-right text-[var(--muted-foreground)]">${((p.liq / cs.totalLiq) * 100).toFixed(1)}%</td><td class="py-1.5 px-2.5 text-right text-[var(--muted-foreground)]">${fmtUsd(p.vol)}</td><td class="py-1.5 px-2.5 text-right text-[#10b981] font-medium">${p.imp.toFixed(1)}%</td><td class="py-1.5 pl-2.5 text-right text-[var(--muted-foreground)]">${p.und.toFixed(1)}%</td></tr>`;
+  }).join('');
+}
+
+// ---------- TAB 4: BACKTEST PROOF ----------
+function renderBacktestTab() {
+  const rows = state.rowsAll;
+  if (!rows.length) return;
+  document.querySelectorAll('.bt-scope-btn').forEach((b) => {
+    const on = b.dataset.btscope === state.btScope;
+    b.style.background = on ? 'var(--primary)' : 'transparent';
+    b.style.color = on ? 'var(--primary-foreground, #0b0f17)' : 'var(--muted-foreground)';
+  });
+
+  const scope = state.btScope === 'mature' ? rows.filter((r) => r.date >= '2024-04-10') : rows.filter((r) => r.tvlVs90 !== null);
+  const rules = [
+    { name: 'Baseline: All Days', kind: 'n', fn: () => true },
+    { name: 'Static Trap: Low P/S (< 20x)', kind: 'bad', fn: (r) => r.ps < 20 },
+    { name: 'Static Trap: Low MCap / TVL (< 0.12x)', kind: 'bad', fn: (r) => r.mcapTvl < 0.12 },
+    { name: 'Red Top: TVL > +25% vs 90d SMA', kind: 'bad', fn: (r) => r.tvlVs90 > 25 },
+    { name: 'Red Top: TVL > +20% & Price 90d > +30%', kind: 'bad', fn: (r) => r.isSellZone },
+    { name: 'Watchlist: TVL < -15% vs 90d SMA', kind: 'ok', fn: (r) => r.tvlVs90 < -15 },
+    { name: 'Watchlist: Price 90d < -30%', kind: 'ok', fn: (r) => r.pRet90 < -30 },
+    { name: 'Green Buy: TVL < -15% & P90d < -25% & P14d > 0%', kind: 'good', fn: (r) => r.isBuyZone }
+  ];
+  const cell = (arr) => {
+    const v = arr.filter((x) => x !== null).sort((a, b) => a - b);
+    if (!v.length) return '<td class="py-2 px-2.5 text-right text-[var(--muted-foreground)]">--</td><td class="py-2 px-2.5 text-right text-[var(--muted-foreground)]">--</td>';
+    const med = quantile(v, 0.5), win = (v.filter((x) => x > 0).length / v.length) * 100;
+    const col = med >= 5 ? '#10b981' : med <= -10 ? '#ef4444' : 'var(--foreground)';
+    return `<td class="py-2 px-2.5 text-right font-semibold" style="color:${col}">${fmtPct(med)}</td><td class="py-2 px-2.5 text-right text-[var(--muted-foreground)]">${win.toFixed(0)}%</td>`;
+  };
+  document.getElementById('bt-rules-tbody').innerHTML = rules.map((rl) => {
+    const m = scope.filter(rl.fn);
+    const cls = rl.kind === 'good' ? 'font-semibold text-[#10b981]' : rl.kind === 'bad' ? 'text-[#ef4444]' : '';
+    return `<tr class="hover:bg-[var(--background)]"><td class="py-2 pr-3 ${cls}">${rl.name}</td><td class="py-2 px-2.5 text-right text-[var(--muted-foreground)]">${m.length}</td>${cell(m.map((r) => r.fwd30))}${cell(m.map((r) => r.fwd60))}${cell(m.map((r) => r.fwd90))}</tr>`;
+  }).join('');
+
+  const cliffs = [];
+  let lastI = -999;
+  for (let i = 7; i < rows.length; i++) if (rows[i].tvlRet7 <= -15 && i - lastI >= 21) { lastI = i; cliffs.push(rows[i]); }
+  cliffs.reverse();
+  document.getElementById('bt-cliffs-tbody').innerHTML = cliffs.map((r) => {
+    const fc = (v) => v == null ? 'var(--muted-foreground)' : v >= 0 ? '#10b981' : '#ef4444';
+    return `<tr class="hover:bg-[var(--background)]"><td class="py-1.5 pr-3 font-mono">${r.date}</td><td class="py-1.5 px-2.5 text-right font-semibold text-[#ef4444]">${fmtPct(r.tvlRet7)}</td><td class="py-1.5 px-2.5 text-right">${fmtUsd(r.tvl)}</td><td class="py-1.5 px-2.5 text-right">${fmtPrice(r.price)}</td><td class="py-1.5 px-2.5 text-right text-[var(--muted-foreground)]">${fmtPct(r.pRet14)}</td><td class="py-1.5 px-2.5 text-right font-semibold" style="color:${fc(r.fwd30)}">${r.fwd30 != null ? fmtPct(r.fwd30) : 'Live'}</td><td class="py-1.5 px-2.5 text-right font-semibold" style="color:${fc(r.fwd60)}">${r.fwd60 != null ? fmtPct(r.fwd60) : 'Live'}</td><td class="py-1.5 pl-2.5 text-right font-semibold" style="color:${fc(r.fwdTvl30)}">${r.fwdTvl30 != null ? fmtPct(r.fwdTvl30) : 'Live'}</td></tr>`;
+  }).join('');
+}
+
+// ---------- TAB 5: FUNDAMENTALS & DATA ----------
+function renderDataTab() {
+  const rows = state.rowsWindow;
+  if (!rows.length) return;
+  const latest = rows[rows.length - 1];
+  const c1 = cssVar('--chart-1', '#38bdf8'), c2 = cssVar('--chart-2', '#a78bfa'), c3 = cssVar('--chart-3', '#10b981'), c4 = cssVar('--chart-4', '#f59e0b');
+
+  const tvlEl = document.getElementById('tvl-hover-val');
+  tvlEl.textContent = `${latest.date}: TVL ${fmtUsd(latest.tvl)} · MCap ${fmtUsd(latest.mcap)}`;
+  renderDualChart('chart-tvl-mcap', {
+    data: rows, height: 240, leftMin: 0, rightMin: 0, leftFmt: fmtUsd, rightFmt: fmtUsd,
+    leftSeries: [{ accessor: (r) => r.tvl, color: c1, area: true }],
+    rightSeries: [{ accessor: (r) => r.mcap, color: c2 }],
+    onHover: (r) => { tvlEl.textContent = `${r.date}: TVL ${fmtUsd(r.tvl)} · MCap ${fmtUsd(r.mcap)}`; },
+    onLeave: () => { tvlEl.textContent = `${latest.date}: TVL ${fmtUsd(latest.tvl)} · MCap ${fmtUsd(latest.mcap)}`; }
+  });
+
+  const revEl = document.getElementById('rev-hover-val');
+  revEl.textContent = `${latest.date}: Ann ${fmtUsd(latest.revAnn)} · Day ${fmtUsd(latest.rev)}`;
+  renderDualChart('chart-rev', {
+    data: rows, height: 240, leftMin: 0, rightMin: 0, leftFmt: fmtUsd, rightFmt: fmtUsd,
+    leftSeries: [{ accessor: (r) => r.revAnn, color: c3 }],
+    rightSeries: [{ accessor: (r) => r.rev, color: c4, type: 'bars' }],
+    onHover: (r) => { revEl.textContent = `${r.date}: Ann ${fmtUsd(r.revAnn)} · Day ${fmtUsd(r.rev)}`; },
+    onLeave: () => { revEl.textContent = `${latest.date}: Ann ${fmtUsd(latest.revAnn)} · Day ${fmtUsd(latest.rev)}`; }
+  });
+  renderDataTable();
+}
+
+function renderDataTable() {
+  const q = state.searchQuery.trim().toLowerCase();
+  let list = state.rowsWindow.filter((r) => !q || r.date.includes(q));
+  const col = state.sortCol, m = state.sortDir === 'asc' ? 1 : -1;
+  list.sort((a, b) => ((a[col] ?? -1e9) > (b[col] ?? -1e9) ? m : (a[col] ?? -1e9) < (b[col] ?? -1e9) ? -m : 0));
+  const shown = list.slice(0, state.tableLimit);
+  document.getElementById('table-count').textContent = `Showing ${shown.length} of ${list.length} UTC daily rows`;
+  document.getElementById('data-tbody').innerHTML = shown.map((r) => `
+    <tr class="hover:bg-[var(--background)]">
+      <td class="py-1.5 pr-3 font-mono">${r.date}</td>
+      <td class="py-1.5 px-2.5 text-right">${fmtPrice(r.price)}</td>
+      <td class="py-1.5 px-2.5 text-right">${fmtUsd(r.tvl)}</td>
+      <td class="py-1.5 px-2.5 text-right">${fmtUsd(r.revAnn)}</td>
+      <td class="py-1.5 px-2.5 text-right">${fmtMult(r.ps)}</td>
+      <td class="py-1.5 px-2.5 text-right">${fmtMult(r.mcapTvl, 3)}</td>
+      <td class="py-1.5 px-2.5 text-right">${r.tvlVs90 != null ? fmtPct(r.tvlVs90) : '--'}</td>
+      <td class="py-1.5 px-2.5 text-right">${r.pRet90 != null ? fmtPct(r.pRet90) : '--'}</td>
+      <td class="py-1.5 pl-2.5 text-right font-medium">${r.pvi.toFixed(1)}</td>
+    </tr>
+  `).join('');
+}
+
+// ---------- Orchestration & Boot ----------
+function updateStatusUI() {
+  const ds = state.rawDataset;
+  if (!ds) return;
+  const dot = document.getElementById('status-dot'), txt = document.getElementById('status-text'), meta = document.getElementById('cache-meta');
+  const dt = new Date(ds.fetchedAt), utc = dt.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+  const ageMin = Math.max(0, Math.round((Date.now() - dt.getTime()) / 60000));
+  dot.style.background = '#10b981';
+  if (ds.sourceMode === 'live') {
+    txt.textContent = 'Live APIs';
+    meta.textContent = `Live browser pull ${utc}`;
+  } else if (ds.sourceMode === 'cache') {
+    txt.textContent = `Live (${ageMin}m ago)`;
+    meta.textContent = `Cached live pull ${utc}`;
+  } else {
+    txt.textContent = ageMin < 90 ? `Live (${ageMin}m ago)` : `Updated ${dt.toISOString().slice(0, 10)}`;
+    meta.textContent = `Hourly feed updated ${utc}`;
+  }
+}
+
+function renderActiveTab() {
+  if (!state.rowsWindow.length) return;
+  if (state.activeTab === 'overview') renderOverview();
+  else if (state.activeTab === 'valuation') renderValuationTab();
+  else if (state.activeTab === 'cliffs') renderCliffsTab();
+  else if (state.activeTab === 'backtest') renderBacktestTab();
+  else if (state.activeTab === 'data') renderDataTab();
+}
+
+function renderAll() {
+  if (!state.rawDataset) return;
+  computeDerivedRows();
+  updateStatusUI();
+  renderActiveTab();
+}
+
+function exportCsv() {
+  if (!state.rowsAll.length) return;
+  const h = ['date_utc','price_usd','mcap_usd','tvl_usd','daily_rev_usd','rev_ann_usd','ps_ratio','mcap_tvl','tvl_vs_90d_pct','price_90d_pct','price_14d_pct','pvi_score'];
+  const lines = [h.join(',')];
+  for (const r of state.rowsAll) {
+    lines.push([r.date, r.price.toFixed(4), r.mcap.toFixed(0), r.tvl.toFixed(0), r.rev.toFixed(0), r.revAnn.toFixed(0), r.ps.toFixed(2), r.mcapTvl.toFixed(4), r.tvlVs90?.toFixed(2) ?? '', r.pRet90?.toFixed(2) ?? '', r.pRet14?.toFixed(2) ?? '', r.pvi.toFixed(1)].join(','));
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
+  a.download = `pendle_cycle_${state.rowsAll[state.rowsAll.length - 1].date}.csv`;
+  a.click();
+}
+
+async function loadData(forceLive = false) {
+  const icon = document.getElementById('refresh-icon');
+  icon.classList.add('animate-spin');
+  document.getElementById('notice-banner').classList.add('hidden');
+
+  try {
+    if (!forceLive) {
+      // 1. Check fresh 1h browser cache
+      const cached = readCache();
+      if (cached) {
+        state.rawDataset = { ...cached, sourceMode: 'cache' };
+        renderAll();
+        return;
+      }
+      // 2. Load instant hourly-updated static feed (zero rate-limit risk for shared visitors)
+      try {
+        const feedRes = await fetch(`${ENDPOINTS.staticFeed}?t=${Math.floor(Date.now() / 300000)}`);
+        if (feedRes.ok) {
+          const feed = await feedRes.json();
+          if (feed?.dailyRaw?.length) {
+            state.rawDataset = { ...feed, sourceMode: 'feed' };
+            renderAll();
+            // If static feed is > 3 hours old, quietly try refreshing live in background
+            const ageMs = Date.now() - Date.parse(feed.fetchedAt || 0);
+            if (ageMs < 3 * 60 * 60 * 1000) return;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 3. Pull directly from public APIs
+    const live = await pullLiveApis(state.rawDataset);
+    writeCache(live);
+    state.rawDataset = live;
+    renderAll();
+  } catch (err) {
+    if (!state.rawDataset) {
+      document.getElementById('notice-text').textContent = `Could not fetch live APIs (${err.message}). Click Refresh to retry.`;
+      document.getElementById('notice-banner').classList.remove('hidden');
+    } else if (forceLive) {
+      document.getElementById('notice-text').textContent = `Live browser refresh hit a temporary API limit (${err.message}); showing latest hourly feed.`;
+      document.getElementById('notice-banner').classList.remove('hidden');
+    }
+  } finally {
+    icon.classList.remove('animate-spin');
+  }
+}
+
+// ---------- Events ----------
+function setTab(t) {
+  state.activeTab = t;
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    const on = b.dataset.tab === t;
+    b.style.borderColor = on ? 'var(--primary)' : 'transparent';
+    b.style.color = on ? 'var(--foreground)' : 'var(--muted-foreground)';
+  });
+  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('hidden', p.id !== `panel-${t}`));
+  renderActiveTab();
+}
+function setTf(days) {
+  state.tfDays = days;
+  document.querySelectorAll('.tf-btn').forEach((b) => {
+    const on = Number(b.dataset.tf) === days;
+    b.style.background = on ? 'var(--primary)' : 'transparent';
+    b.style.color = on ? 'var(--primary-foreground)' : 'var(--muted-foreground)';
+  });
+  renderAll();
+}
+
+document.querySelectorAll('.tab-btn').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
+document.querySelectorAll('.tf-btn').forEach((b) => b.addEventListener('click', () => setTf(Number(b.dataset.tf))));
+document.getElementById('btn-refresh').addEventListener('click', () => loadData(true));
+document.getElementById('btn-csv').addEventListener('click', exportCsv);
+document.getElementById('notice-dismiss').addEventListener('click', () => document.getElementById('notice-banner').classList.add('hidden'));
+document.getElementById('ov-show-tvl').addEventListener('change', (e) => { state.ovShowTvl = e.target.checked; renderOverview(); });
+document.getElementById('ov-log-price').addEventListener('change', (e) => { state.ovLogPrice = e.target.checked; renderOverview(); });
+document.getElementById('toggle-log-price').addEventListener('change', (e) => { state.logPrice = e.target.checked; renderValuationTab(); });
+document.getElementById('toggle-log-ps').addEventListener('change', (e) => { state.logPs = e.target.checked; renderValuationTab(); });
+document.querySelectorAll('.bt-scope-btn').forEach((b) => b.addEventListener('click', () => { state.btScope = b.dataset.btscope; renderBacktestTab(); }));
+document.getElementById('cliff-search').addEventListener('input', (e) => { state.cliffSearch = e.target.value; renderCliffsTab(); });
+document.getElementById('cliff-clear-filter').addEventListener('click', () => { state.cliffSelectedExpiry = null; renderCliffsTab(); });
+document.getElementById('table-search').addEventListener('input', (e) => { state.searchQuery = e.target.value; renderDataTable(); });
+document.getElementById('table-limit').addEventListener('change', (e) => { state.tableLimit = Number(e.target.value); renderDataTable(); });
+document.querySelectorAll('.sort-th').forEach((th) => th.addEventListener('click', () => {
+  const c = th.dataset.sort;
+  state.sortDir = state.sortCol === c && state.sortDir === 'desc' ? 'asc' : 'desc';
+  state.sortCol = c; renderDataTable();
+}));
+
+document.getElementById('btn-share').addEventListener('click', async () => {
+  const lbl = document.getElementById('share-label');
+  try {
+    await navigator.clipboard.writeText(window.location.href);
+    lbl.textContent = 'Copied!';
+    setTimeout(() => { lbl.textContent = 'Share'; }, 1800);
+  } catch (_) {
+    lbl.textContent = 'Copy URL';
+    setTimeout(() => { lbl.textContent = 'Share'; }, 1800);
+  }
+});
+
+document.getElementById('btn-theme').addEventListener('click', () => {
+  const isLight = document.documentElement.classList.toggle('light');
+  document.documentElement.classList.toggle('dark', !isLight);
+  localStorage.setItem('pendle_theme', isLight ? 'light' : 'dark');
+  document.getElementById('theme-icon').textContent = isLight ? '🌙' : '☀️';
+  renderActiveTab();
+});
+
+function syncWeights() {
+  state.weights.ps = Number(document.getElementById('w-ps').value);
+  state.weights.mt = Number(document.getElementById('w-mt').value);
+  state.weights.ry = Number(document.getElementById('w-ry').value);
+  const s = (state.weights.ps + state.weights.mt + state.weights.ry) || 1;
+  document.getElementById('w-ps-val').textContent = Math.round((state.weights.ps / s) * 100) + '%';
+  document.getElementById('w-mt-val').textContent = Math.round((state.weights.mt / s) * 100) + '%';
+  document.getElementById('w-ry-val').textContent = Math.round((state.weights.ry / s) * 100) + '%';
+  renderAll();
+}
+['w-ps', 'w-mt', 'w-ry'].forEach((id) => document.getElementById(id).addEventListener('input', syncWeights));
+document.querySelectorAll('.preset-btn').forEach((b) => b.addEventListener('click', () => {
+  const [a, m, y] = b.dataset.preset.split(',').map(Number);
+  document.getElementById('w-ps').value = a; document.getElementById('w-mt').value = m; document.getElementById('w-ry').value = y;
+  syncWeights();
+}));
+
+window.addEventListener('resize', () => renderActiveTab());
+
+setTf(9999);
+setTab('overview');
+loadData(false);

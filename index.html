@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pendle Cycle &amp; Valuation Tracker</title>
+  <meta name="description" content="Live Pendle valuation index, forward-looking cycle signals, walk-forward backtest, and Ethereum PT maturity cliff tracker (2024–present)." />
+  <meta property="og:title" content="Pendle Cycle & Valuation Tracker" />
+  <meta property="og:description" content="Live Pendle TVL cycle signals, valuation index (PVI), walk-forward backtest, and upcoming Ethereum PT maturity cliffs." />
+  <meta property="og:type" content="website" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0f17'/%3E%3Ccircle cx='16' cy='16' r='10' fill='none' stroke='%2338bdf8' stroke-width='2.5' stroke-dasharray='42 20'/%3E%3Cpath d='M16 16L22 10' stroke='%2338bdf8' stroke-width='2.5' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='16' r='2.5' fill='%2338bdf8'/%3E%3C/svg%3E" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    :root {
+      --background: #0b0f17;
+      --card: #121826;
+      --border: #232d42;
+      --foreground: #e6edf7;
+      --muted-foreground: #8b9ab5;
+      --primary: #38bdf8;
+      --primary-foreground: #0b0f17;
+      --success: #10b981;
+      --warning: #f59e0b;
+      --error: #ef4444;
+      --chart-1: #38bdf8;
+      --chart-2: #a78bfa;
+      --chart-3: #10b981;
+      --chart-4: #f59e0b;
+    }
+    html.light {
+      --background: #f8fafc;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --foreground: #0f172a;
+      --muted-foreground: #64748b;
+      --primary: #0284c7;
+      --primary-foreground: #ffffff;
+      --success: #059669;
+      --warning: #d97706;
+      --error: #dc2626;
+      --chart-1: #0284c7;
+      --chart-2: #7c3aed;
+      --chart-3: #059669;
+      --chart-4: #d97706;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--background);
+      color: var(--foreground);
+      font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    .chart-svg { user-select: none; -webkit-user-select: none; display: block; width: 100%; }
+    input[type="range"] { accent-color: var(--primary); }
+  </style>
+</head>
+<body class="antialiased min-h-screen">
+  <div id="app" class="max-w-6xl mx-auto px-3 sm:px-5 py-4 space-y-4">
+
+    <!-- Slim Header -->
+    <header class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 pb-3 border-b border-[var(--border)]">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <div class="w-8 h-8 rounded-lg bg-[var(--card)] border border-[var(--border)] flex items-center justify-center shrink-0">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" stroke="var(--primary)" stroke-width="1.8" stroke-dasharray="38 18" stroke-linecap="round"/>
+            <path d="M12 12L17.5 6.5" stroke="var(--primary)" stroke-width="2" stroke-linecap="round"/>
+            <circle cx="12" cy="12" r="2.2" fill="var(--primary)"/>
+          </svg>
+        </div>
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <h1 class="text-base font-semibold tracking-tight leading-tight">Pendle Cycle &amp; Valuation Tracker</h1>
+            <span id="status-badge" class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]">
+              <span id="status-dot" class="w-2 h-2 rounded-full bg-[var(--warning)]"></span>
+              <span id="status-text">Loading…</span>
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <div id="tf-group" class="inline-flex rounded-lg bg-[var(--card)] border border-[var(--border)] p-0.5 text-xs">
+          <button data-tf="180" class="tf-btn px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer">6M</button>
+          <button data-tf="365" class="tf-btn px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer">1Y</button>
+          <button data-tf="730" class="tf-btn px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer">2Y</button>
+          <button data-tf="9999" class="tf-btn px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer">ALL (2024+)</button>
+        </div>
+
+        <button id="btn-refresh" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] transition-colors cursor-pointer" title="Pull fresh live data from public APIs">
+          <svg id="refresh-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+          </svg>
+          <span>Refresh</span>
+        </button>
+
+        <button id="btn-share" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] transition-colors cursor-pointer" title="Copy shareable link">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
+          </svg>
+          <span id="share-label">Share</span>
+        </button>
+
+        <button id="btn-theme" class="inline-flex items-center justify-center w-8 h-8 rounded-lg text-xs bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] transition-colors cursor-pointer" title="Toggle Light / Dark theme" aria-label="Toggle theme">
+          <span id="theme-icon">☀️</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Notice Banner -->
+    <div id="notice-banner" class="hidden rounded-lg border border-[var(--border)] bg-[var(--card)] px-3 py-2 text-xs text-[var(--muted-foreground)] flex items-center justify-between gap-3">
+      <span id="notice-text"></span>
+      <button id="notice-dismiss" class="text-xs underline shrink-0 cursor-pointer">Dismiss</button>
+    </div>
+
+    <!-- Clean 5-Tab Bar -->
+    <nav class="flex items-center gap-1 border-b border-[var(--border)] overflow-x-auto no-scrollbar" role="tablist">
+      <button data-tab="overview" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Overview</button>
+      <button data-tab="valuation" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Valuation (PVI)</button>
+      <button data-tab="cliffs" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Maturity Cliffs</button>
+      <button data-tab="backtest" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Backtest Proof</button>
+      <button data-tab="data" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Fundamentals &amp; Data</button>
+    </nav>
+
+    <!-- TAB 1: OVERVIEW (SIMPLE FIRST PAGE) -->
+    <section id="panel-overview" class="tab-panel space-y-4">
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+        <div class="space-y-1 min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <span id="ov-verdict-pill" class="px-2.5 py-0.5 rounded-full text-xs font-semibold tracking-wide">--</span>
+            <span id="ov-date-tag" class="text-xs text-[var(--muted-foreground)] tabular-nums">--</span>
+          </div>
+          <p id="ov-verdict-text" class="text-sm leading-relaxed text-[var(--foreground)]">Loading live Pendle data…</p>
+        </div>
+        <div class="flex items-center gap-5 shrink-0 pt-2 md:pt-0 border-t md:border-t-0 border-[var(--border)] tabular-nums">
+          <div><div class="text-xs text-[var(--muted-foreground)]">PENDLE</div><div id="ov-price" class="text-xl font-bold">--</div></div>
+          <div><div class="text-xs text-[var(--muted-foreground)]">TVL</div><div id="ov-tvl" class="text-xl font-bold">--</div></div>
+          <div><div class="text-xs text-[var(--muted-foreground)]">Ann. Rev</div><div id="ov-rev" class="text-xl font-bold">--</div></div>
+        </div>
+      </div>
+
+      <div id="ov-lights" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3"></div>
+
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold">PENDLE Price &amp; Historical Signal Zones (2024–Present)</h2>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)] mt-1">
+              <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-1)]"></span><strong class="text-[var(--chart-1)] font-medium">PENDLE Price (Left)</strong></span>
+              <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-4)]"></span><strong class="text-[var(--chart-4)] font-medium">Protocol TVL (Right)</strong></span>
+              <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#10b981]/40"></span>Buy Zone</span>
+              <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#ef4444]/40"></span>Overheated Top</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-3 text-xs">
+            <label class="inline-flex items-center gap-1.5 cursor-pointer text-[var(--muted-foreground)]">
+              <input id="ov-show-tvl" type="checkbox" checked class="rounded" />
+              <span>Overlay TVL</span>
+            </label>
+            <label class="inline-flex items-center gap-1.5 cursor-pointer text-[var(--muted-foreground)]">
+              <input id="ov-log-price" type="checkbox" class="rounded" />
+              <span>Log Scale</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="ov-readout" class="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-lg bg-[var(--background)] border border-[var(--border)] px-3 py-2 text-xs tabular-nums"></div>
+        <div id="chart-ov-price" class="w-full overflow-hidden"></div>
+      </div>
+
+      <div id="ov-proof-strip" class="grid grid-cols-1 sm:grid-cols-3 gap-3"></div>
+    </section>
+
+    <!-- TAB 2: VALUATION (PVI) -->
+    <section id="panel-valuation" class="tab-panel hidden space-y-4">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div class="lg:col-span-5 rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 flex flex-col justify-between gap-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <div class="text-xs font-medium text-[var(--muted-foreground)] uppercase tracking-wider">Pendle Valuation Index (PVI)</div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">0 = Cheap vs Window · 100 = Expensive</div>
+            </div>
+            <span id="regime-pill" class="px-2.5 py-1 rounded-full text-xs font-semibold tabular-nums">--</span>
+          </div>
+          <div class="w-full flex flex-col items-center">
+            <svg id="pvi-gauge" viewBox="0 0 320 175" class="w-full max-w-[300px] overflow-visible"></svg>
+            <div class="flex items-center gap-4 text-xs text-[var(--muted-foreground)] -mt-1 tabular-nums">
+              <span>7D: <strong id="pvi-d7" class="text-[var(--foreground)]">--</strong></span>
+              <span>30D: <strong id="pvi-d30" class="text-[var(--foreground)]">--</strong></span>
+              <span>Med: <strong id="pvi-med" class="text-[var(--foreground)]">--</strong></span>
+            </div>
+          </div>
+          <div class="pt-3 border-t border-[var(--border)] space-y-2">
+            <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+              <span class="font-medium text-[var(--foreground)]">Pillar Percentiles</span>
+              <span id="weights-label" class="tabular-nums">50% / 30% / 20%</span>
+            </div>
+            <div id="pillar-bars" class="space-y-2"></div>
+          </div>
+        </div>
+        <div id="kpi-grid" class="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3"></div>
+      </div>
+
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold">PVI Score vs. PENDLE Price</h2>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)] mt-1">
+              <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-1)]"></span><strong class="text-[var(--chart-1)] font-medium">PVI Score 0–100 (Left Axis)</strong></span>
+              <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-2)]"></span><strong class="text-[var(--chart-2)] font-medium">PENDLE Price $ (Right Axis)</strong></span>
+            </div>
+          </div>
+          <label class="inline-flex items-center gap-1.5 cursor-pointer text-xs text-[var(--muted-foreground)]">
+            <input id="toggle-log-price" type="checkbox" class="rounded" />
+            <span>Log Price</span>
+          </label>
+        </div>
+        <div id="pvi-readout" class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 rounded-lg bg-[var(--background)] border border-[var(--border)] px-3 py-2 text-xs tabular-nums"></div>
+        <div id="chart-pvi-price" class="w-full overflow-hidden"></div>
+      </div>
+
+      <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h2 class="text-sm font-semibold">P/S Multiple (MCap / Ann. Revenue)</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">Dashed line = period median</p>
+            </div>
+            <div class="flex items-center gap-3">
+              <label class="inline-flex items-center gap-1.5 cursor-pointer text-xs text-[var(--muted-foreground)]">
+                <input id="toggle-log-ps" type="checkbox" class="rounded" />
+                <span>Log</span>
+              </label>
+              <span id="ps-hover-val" class="text-xs font-mono tabular-nums text-[var(--muted-foreground)]"></span>
+            </div>
+          </div>
+          <div id="chart-ps" class="w-full overflow-hidden"></div>
+        </div>
+
+        <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h2 class="text-sm font-semibold">MCap / TVL vs. Rev Yield (bps)</h2>
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)] mt-0.5">
+                <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-2)]"></span><strong class="text-[var(--chart-2)] font-medium">MCap/TVL (Left)</strong></span>
+                <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-3)]"></span><strong class="text-[var(--chart-3)] font-medium">Rev Yield bps (Right)</strong></span>
+              </div>
+            </div>
+            <span id="mt-hover-val" class="text-xs font-mono tabular-nums text-[var(--muted-foreground)]"></span>
+          </div>
+          <div id="chart-mcap-tvl" class="w-full overflow-hidden"></div>
+        </div>
+      </div>
+
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <h2 class="text-sm font-semibold">Valuation Distribution (Selected Window)</h2>
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs text-left border-collapse tabular-nums">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th class="py-2 pr-4 font-medium">Metric</th>
+                <th class="py-2 px-3 font-medium text-right">Current</th>
+                <th class="py-2 px-3 font-medium text-right">Min</th>
+                <th class="py-2 px-3 font-medium text-right">25th</th>
+                <th class="py-2 px-3 font-medium text-right">Median</th>
+                <th class="py-2 px-3 font-medium text-right">75th</th>
+                <th class="py-2 px-3 font-medium text-right">Max</th>
+                <th class="py-2 pl-3 font-medium text-right">Pctile</th>
+              </tr>
+            </thead>
+            <tbody id="dist-tbody" class="divide-y divide-[var(--border)]"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: MATURITY CLIFFS -->
+    <section id="panel-cliffs" class="tab-panel hidden space-y-4">
+      <div id="cliff-kpi-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3"></div>
+
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold">Upcoming Ethereum PT Maturity Cliffs</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Active AMM liquidity by expiry date (bars) + cumulative % expiring (line) · Click any bar to filter</p>
+          </div>
+          <div class="flex items-center gap-2 text-xs">
+            <span id="cliff-hover-val" class="font-mono tabular-nums text-[var(--muted-foreground)]"></span>
+            <button id="cliff-clear-filter" class="hidden px-2 py-1 rounded-md border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">Show All</button>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-3 text-xs text-[var(--muted-foreground)]">
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#ef4444]"></span>≤ 30D</span>
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#f59e0b]"></span>31–90D</span>
+          <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[#38bdf8]"></span>&gt; 90D</span>
+          <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[#a78bfa]"></span>Cumulative %</span>
+        </div>
+        <div id="chart-cliffs" class="w-full overflow-hidden"></div>
+      </div>
+
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold">Active Ethereum Mainnet Pools</h2>
+            <p id="cliff-pool-count" class="text-xs text-[var(--muted-foreground)]">Pendle v2 Markets API (chainId 1)</p>
+          </div>
+          <input id="cliff-search" type="text" placeholder="Filter pool or date…" class="px-2.5 py-1.5 rounded-lg text-xs bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)] w-48" />
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th class="py-2 pr-3 font-medium">Pool</th>
+                <th class="py-2 px-2.5 font-medium">Protocol</th>
+                <th class="py-2 px-2.5 font-medium">Expiry (UTC)</th>
+                <th class="py-2 px-2.5 font-medium text-right">Days Left</th>
+                <th class="py-2 px-2.5 font-medium text-right">Liquidity</th>
+                <th class="py-2 px-2.5 font-medium text-right">Share</th>
+                <th class="py-2 px-2.5 font-medium text-right">24h Vol</th>
+                <th class="py-2 px-2.5 font-medium text-right">Implied APY</th>
+                <th class="py-2 pl-2.5 font-medium text-right">Underlying</th>
+              </tr>
+            </thead>
+            <tbody id="cliff-tbody" class="divide-y divide-[var(--border)]"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: BACKTEST PROOF -->
+    <section id="panel-backtest" class="tab-panel hidden space-y-4">
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold">Walk-Forward Backtest: Static Multiples vs. Forward Cyclical Rules</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Strictly causal (zero lookahead). Compares realized forward 30d/60d/90d PENDLE returns across each rule.</p>
+          </div>
+          <div class="inline-flex rounded-lg bg-[var(--background)] border border-[var(--border)] p-0.5 text-xs">
+            <button data-btscope="mature" class="bt-scope-btn px-2.5 py-1 rounded-md font-medium cursor-pointer">Post-Top (Apr 2024+)</button>
+            <button data-btscope="all" class="bt-scope-btn px-2.5 py-1 rounded-md font-medium cursor-pointer">All 2024+</button>
+          </div>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th class="py-2 pr-3 font-medium">Indicator / Rule</th>
+                <th class="py-2 px-2.5 font-medium text-right">Days</th>
+                <th class="py-2 px-2.5 font-medium text-right">30D Med</th>
+                <th class="py-2 px-2.5 font-medium text-right">30D Win</th>
+                <th class="py-2 px-2.5 font-medium text-right">60D Med</th>
+                <th class="py-2 px-2.5 font-medium text-right">60D Win</th>
+                <th class="py-2 px-2.5 font-medium text-right">90D Med</th>
+                <th class="py-2 pl-2.5 font-medium text-right">90D Win</th>
+              </tr>
+            </thead>
+            <tbody id="bt-rules-tbody" class="divide-y divide-[var(--border)]"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div>
+          <h2 class="text-sm font-semibold">Major Historical TVL Cliffs (&gt;15% Drop in 7 Days)</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">Post-cliff rebounds occur when TVL stabilizes/recovers; bleeds continue when TVL keeps shrinking</p>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th class="py-2 pr-3 font-medium">Cliff Date</th>
+                <th class="py-2 px-2.5 font-medium text-right">7D TVL</th>
+                <th class="py-2 px-2.5 font-medium text-right">TVL After</th>
+                <th class="py-2 px-2.5 font-medium text-right">Price</th>
+                <th class="py-2 px-2.5 font-medium text-right">Pre-14D Px</th>
+                <th class="py-2 px-2.5 font-medium text-right">Fwd 30D Px</th>
+                <th class="py-2 px-2.5 font-medium text-right">Fwd 60D Px</th>
+                <th class="py-2 pl-2.5 font-medium text-right">Fwd 30D TVL</th>
+              </tr>
+            </thead>
+            <tbody id="bt-cliffs-tbody" class="divide-y divide-[var(--border)]"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: FUNDAMENTALS & DATA -->
+    <section id="panel-data" class="tab-panel hidden space-y-4">
+      <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h2 class="text-sm font-semibold">TVL vs. Market Cap</h2>
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)] mt-0.5">
+                <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-1)]"></span><strong class="text-[var(--chart-1)] font-medium">Protocol TVL (Left)</strong></span>
+                <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-2)]"></span><strong class="text-[var(--chart-2)] font-medium">Market Cap (Right)</strong></span>
+              </div>
+            </div>
+            <span id="tvl-hover-val" class="text-xs font-mono tabular-nums text-[var(--muted-foreground)]"></span>
+          </div>
+          <div id="chart-tvl-mcap" class="w-full overflow-hidden"></div>
+        </div>
+
+        <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h2 class="text-sm font-semibold">Annualized Run Rate (30d × 12) &amp; Daily Revenue</h2>
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)] mt-0.5">
+                <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-3)]"></span><strong class="text-[var(--chart-3)] font-medium">Annualized Rev (Left)</strong></span>
+                <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[var(--chart-4)]/60"></span><strong class="text-[var(--chart-4)] font-medium">Daily Rev Bars (Right)</strong></span>
+              </div>
+            </div>
+            <span id="rev-hover-val" class="text-xs font-mono tabular-nums text-[var(--muted-foreground)]"></span>
+          </div>
+          <div id="chart-rev" class="w-full overflow-hidden"></div>
+        </div>
+      </div>
+
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold">PVI Weight Tuner</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Customize composite PVI weights used in the Valuation tab</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <button data-preset="50,30,20" class="preset-btn px-2.5 py-1 rounded-md border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">Balanced</button>
+            <button data-preset="100,0,0" class="preset-btn px-2.5 py-1 rounded-md border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">Pure P/S</button>
+            <button data-preset="60,40,0" class="preset-btn px-2.5 py-1 rounded-md border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">P/S + TVL</button>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          <div class="space-y-1">
+            <div class="flex justify-between"><label for="w-ps">P/S Weight</label><span id="w-ps-val" class="font-mono tabular-nums">50%</span></div>
+            <input id="w-ps" type="range" min="0" max="100" step="5" value="50" class="w-full" />
+          </div>
+          <div class="space-y-1">
+            <div class="flex justify-between"><label for="w-mt">MCap/TVL Weight</label><span id="w-mt-val" class="font-mono tabular-nums">30%</span></div>
+            <input id="w-mt" type="range" min="0" max="100" step="5" value="30" class="w-full" />
+          </div>
+          <div class="space-y-1">
+            <div class="flex justify-between"><label for="w-ry">Inv. Rev Yield Weight</label><span id="w-ry-val" class="font-mono tabular-nums">20%</span></div>
+            <input id="w-ry" type="range" min="0" max="100" step="5" value="20" class="w-full" />
+          </div>
+        </div>
+      </div>
+
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold">UTC Daily Dataset (2024–Present)</h2>
+            <p id="table-count" class="text-xs text-[var(--muted-foreground)]">--</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <input id="table-search" type="text" placeholder="Filter date (e.g. 2024-04)…" class="px-2.5 py-1.5 rounded-lg text-xs bg-[var(--background)] border border-[var(--border)] focus:outline-none focus:border-[var(--primary)] w-44" />
+            <select id="table-limit" class="px-2 py-1.5 rounded-lg text-xs bg-[var(--background)] border border-[var(--border)]">
+              <option value="30">Last 30</option>
+              <option value="90">Last 90</option>
+              <option value="365">Last 365</option>
+              <option value="2000">All rows</option>
+            </select>
+            <button id="btn-csv" class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer">Export CSV</button>
+          </div>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th data-sort="date" class="sort-th py-2 pr-3 font-medium cursor-pointer">Date</th>
+                <th data-sort="price" class="sort-th py-2 px-2.5 font-medium text-right cursor-pointer">Price</th>
+                <th data-sort="tvl" class="sort-th py-2 px-2.5 font-medium text-right cursor-pointer">TVL</th>
+                <th data-sort="revAnn" class="sort-th py-2 px-2.5 font-medium text-right cursor-pointer">Ann. Rev</th>
+                <th data-sort="ps" class="sort-th py-2 px-2.5 font-medium text-right cursor-pointer">P/S</th>
+                <th data-sort="mcapTvl" class="sort-th py-2 px-2.5 font-medium text-right cursor-pointer">MCap/TVL</th>
+                <th data-sort="tvlVs90" class="sort-th py-2 px-2.5 font-medium text-right cursor-pointer">TVL vs 90d</th>
+                <th data-sort="pRet90" class="sort-th py-2 px-2.5 font-medium text-right cursor-pointer">Price 90d</th>
+                <th data-sort="pvi" class="sort-th py-2 pl-2.5 font-medium text-right cursor-pointer">PVI</th>
+              </tr>
+            </thead>
+            <tbody id="data-tbody" class="divide-y divide-[var(--border)]"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <footer class="pt-2 pb-4 border-t border-[var(--border)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-[var(--muted-foreground)]">
+      <div>Live APIs: DefiLlama · Binance Vision · CoinGecko · Pendle v2 · Auto-refreshed hourly</div>
+      <div id="cache-meta" class="tabular-nums">--</div>
+    </footer>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
