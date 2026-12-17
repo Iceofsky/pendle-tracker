@@ -403,6 +403,25 @@ function zoneRoundTrips(rows) {
   if (pos != null) close(rows.length - 1, true);
   return trips;
 }
+// Local bottoms / tops: the lowest / highest close within PIVOT_DAYS either side. They are only known in
+// hindsight (the last PIVOT_DAYS can't be judged yet) and are used to score the zones, never to trigger them.
+const PIVOT_DAYS = 30;
+function zonePivots(rows) {
+  const out = [];
+  for (let i = PIVOT_DAYS; i + PIVOT_DAYS < rows.length; i++) {
+    const seg = rows.slice(i - PIVOT_DAYS, i + PIVOT_DAYS + 1).map((r) => r.price), r = rows[i];
+    const type = r.price === Math.min(...seg) ? 'bottom' : r.price === Math.max(...seg) ? 'top' : null;
+    if (!type) continue;
+    const want = type === 'bottom' ? 'buy' : 'sell';
+    const near = rows.slice(Math.max(0, i - 7), i + 8).some((x) => x.zone === want);
+    // First day the matching zone flashed in this run-up (walk back, allowing gaps of up to 20 days).
+    let first = null, gap = 0;
+    const floor = Math.max(out.length ? out[out.length - 1].i + 1 : 0, i - 120); // never reach back past the previous top / bottom
+    for (let j = i; j >= floor && gap <= 20; j--) { if (rows[j].zone === want) { first = j; gap = 0; } else gap++; }
+    out.push({ i, type, date: r.date, price: r.price, lights: type === 'bottom' ? r.nLow : r.nHigh, caught: near, firstDate: first != null ? rows[first].date : null, firstPrice: first != null ? rows[first].price : null, lead: first != null ? i - first : null });
+  }
+  return out;
+}
 const zoneOf = (nLow, nHigh) => (nHigh >= ZONE_SELL_N ? ZONES.sell : nLow >= ZONE_BUY_N ? ZONES.buy : nLow >= ZONE_WATCH_N ? ZONES.watch : ZONES.neutral);
 function computeHeat() {
   const ds = state.rawDataset, mj = ds?.majors;
@@ -462,7 +481,7 @@ function computeHeat() {
   }
   if (!rows.length) return;
   const i = n - 1;
-  state.heat = { rows, staleDays: Math.round((Date.parse(lastDate) - Date.parse(rows[rows.length - 1].date)) / 86400000), levels: { sma20: sma(p, i, 20), sma50: sma(p, i, 50), sma200: sma(p, i, 200), hi365: ext(p, i, 365, Math.max), lo365: ext(p, i, 365, Math.min), ethSma200: sma(e, i, 200), btcSma200: sma(b, i, 200) } };
+  state.heat = { rows, pivots: zonePivots(rows), staleDays: Math.round((Date.parse(lastDate) - Date.parse(rows[rows.length - 1].date)) / 86400000), levels: { sma20: sma(p, i, 20), sma50: sma(p, i, 50), sma200: sma(p, i, 200), hi365: ext(p, i, 365, Math.max), lo365: ext(p, i, 365, Math.min), ethSma200: sma(e, i, 200), btcSma200: sma(b, i, 200) } };
 }
 // Recency-weighted quantile: a day one HEAT_HALF_LIFE ago counts half as much as today.
 function weightedQuantile(pairs, q) {
@@ -791,6 +810,11 @@ function renderDualChart(containerId, opts) {
       svg += linePath(s, yRight, 1.9);
     }
   }
+  if (opts.markers) for (const m of opts.markers) {
+    if (m.index < 0 || m.index >= n) continue;
+    const x = xPos(m.index), y = yLeft(m.value), up = m.dir === 'up', t = up ? y + 9 : y - 9, bse = up ? y + 19 : y - 19;
+    svg += `<path d="M ${x.toFixed(1)},${t.toFixed(1)} L ${(x - 5.5).toFixed(1)},${bse.toFixed(1)} L ${(x + 5.5).toFixed(1)},${bse.toFixed(1)} Z" fill="${m.fill}" stroke="${m.stroke}" stroke-width="1.6" />`;
+  }
   svg += `
     <g class="hover-layer" style="display:none; pointer-events:none;">
       <line class="hover-line" x1="0" y1="${pad.top}" x2="0" y2="${pad.top + ch}" stroke="${mutedCol}" stroke-width="1" stroke-dasharray="3 3" />
@@ -1086,6 +1110,8 @@ function renderZonesTab() {
   renderDualChart('chart-zones', {
     data: rows, height: 320, leftFmt: fmtPrice, leftLog: state.zoneLogPrice, rightMin: 0, rightMax: 36, rightFmt: (v) => (v <= 12 ? v.toFixed(0) : ''),
     leftSeries: [{ accessor: (r) => r.price, color: ZONES.neutral.color, width: 2.6, colorFn: (r) => ZONES[r.zone].color }],
+    // Triangles mark real local bottoms (below the line) and tops (above). Filled = the zone was on, hollow = missed.
+    markers: h.pivots.map((v) => ({ index: v.i - (all.length - rows.length), value: v.price, dir: v.type === 'bottom' ? 'up' : 'down', stroke: v.type === 'bottom' ? ZONES.buy.color : ZONES.sell.color, fill: v.caught ? (v.type === 'bottom' ? ZONES.buy.color : ZONES.sell.color) : 'var(--card)' })),
     rightSeries: [{ accessor: (r) => r.nLow, color: '#10b981', type: 'bars' }],
     onHover: readout, onLeave: () => readout(cur)
   });
@@ -1103,6 +1129,17 @@ function renderZonesTab() {
   }
   const { t90 } = heatTestCache;
   document.getElementById('zone-stat').innerHTML = `<strong class="text-[var(--foreground)]">How solid is this?</strong> Across the 12 indicators, cooler readings were followed by stronger 90-day returns (rank correlation ${t90.ic.toFixed(2)}, p ${t90.p < 0.01 ? '< 0.01' : '= ' + t90.p.toFixed(2)}). But the indicators and the light counts were chosen on this same ${all[0].date.slice(0, 4)}–${cur.date.slice(0, 4)} history, and each zone has only a handful of separate episodes, so treat the numbers as a guide, not a forecast. Recent days count more (half-life ${HEAT_HALF_LIFE} days).`;
+
+  const med = (a) => { const v = a.filter((x) => x != null).sort((x, y) => x - y); return v.length ? v[v.length >> 1] : null; };
+  const side = (type) => { const pv = h.pivots.filter((v) => v.type === type), hit = pv.filter((v) => v.caught); return { pv, hit, lead: med(hit.map((v) => v.lead)), gap: med(hit.map((v) => (v.firstPrice ? ((v.price / v.firstPrice) - 1) * 100 : null))) }; };
+  const bt = side('bottom'), tp = side('top');
+  document.getElementById('zone-pivots-summary').innerHTML =
+    `<div class="rounded-lg bg-[var(--background)] border border-[var(--border)] p-3"><div class="font-semibold" style="color:${ZONES.sell.color}">Sell zone: on at ${tp.hit.length} of ${tp.pv.length} local tops</div><div class="text-[var(--muted-foreground)] mt-1">When it caught one, it first flashed a median ${tp.lead ?? '--'} days early and the price rose a further ${tp.gap != null ? fmtPct(tp.gap) : '--'} before topping. The tops it missed were the smaller ones.</div></div>` +
+    `<div class="rounded-lg bg-[var(--background)] border border-[var(--border)] p-3"><div class="font-semibold" style="color:${ZONES.buy.color}">Buy zone: on at ${bt.hit.length} of ${bt.pv.length} local bottoms</div><div class="text-[var(--muted-foreground)] mt-1">When it caught one, it first flashed a median ${bt.lead ?? '--'} days early and the price fell a further ${bt.gap != null ? fmtPct(bt.gap) : '--'} before bottoming. So treat a zone as a window of a few weeks, not a single day.</div></div>`;
+  document.getElementById('zone-pivots-tbody').innerHTML = [...h.pivots].reverse().map((v) => {
+    const c = v.type === 'bottom' ? ZONES.buy.color : ZONES.sell.color;
+    return `<tr><td class="py-1.5 pr-3 font-medium" style="color:${c}">${v.type === 'bottom' ? '▲ Bottom' : '▼ Top'}</td><td class="py-1.5 px-2.5 font-mono">${v.date}</td><td class="py-1.5 px-2.5 text-right">${fmtPrice(v.price)}</td><td class="py-1.5 px-2.5 text-right">${v.lights}/12 ${v.type === 'bottom' ? 'oversold' : 'hot'}</td><td class="py-1.5 px-2.5 font-semibold" style="color:${v.caught ? c : 'var(--muted-foreground)'}">${v.caught ? 'Caught' : 'Missed'}</td><td class="py-1.5 px-2.5 text-[var(--muted-foreground)]">${v.caught && v.firstDate ? `${v.firstDate} · ${v.lead}d early at ${fmtPrice(v.firstPrice)}` : '—'}</td><td class="py-1.5 pl-2.5 text-right">${v.caught && v.firstPrice ? fmtPct(((v.price / v.firstPrice) - 1) * 100) : '—'}</td></tr>`;
+  }).join('');
 
   const trips = zoneRoundTrips(all), fwdTrips = trips.filter((t) => t.forward);
   const pc = (v) => `<span style="color:${v >= 0 ? '#10b981' : '#ef4444'}">${fmtPct(v)}</span>`;
