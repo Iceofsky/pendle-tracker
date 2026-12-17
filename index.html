@@ -179,7 +179,7 @@
 
     <!-- TAB: BUY / SELL ZONES (CYCLE HEAT) -->
     <section id="panel-zones" class="tab-panel hidden space-y-4">
-      <div id="zones-empty" class="hidden rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 text-xs text-[var(--muted-foreground)]">ETH / BTC price history is not in the data feed yet. It is added by the next hourly data refresh.</div>
+      <div id="zones-empty" class="hidden rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 text-xs text-[var(--muted-foreground)]">ETH / BTC price history is not loaded yet. Click Refresh at the top right to pull it live.</div>
       <div id="zones-body" class="space-y-4">
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div class="lg:col-span-5 rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 flex flex-col gap-3">
@@ -591,6 +591,7 @@
     </footer>
   </div>
 
-  <script src="./app.js"></script>
+  <!-- Load app.js with a 5-minute cache-buster so a browser never pairs a new page with an old cached script -->
+  <script>document.write('<script src="./app.js?t=' + Math.floor(Date.now() / 300000) + '"><\/script>');</script>
 </body>
 </html>

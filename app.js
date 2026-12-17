@@ -1,4 +1,4 @@
-const CACHE_KEY = 'pendle_cycle_app_cache_v1';
+const CACHE_KEY = 'pendle_cycle_app_cache_v2'; // bump when the cached dataset shape changes
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 const MIN_DATE = '2024-01-01'; // Exclude pre-2024 bootstrap noise
 const PVI_REV_DAYS = 90;    // Revenue run-rate window for PVI pillars
@@ -12,8 +12,8 @@ const ENDPOINTS = {
   rev: 'https://api.llama.fi/summary/fees/pendle?dataType=dailyRevenue',
   fees: 'https://api.llama.fi/summary/fees/pendle?dataType=dailyFees',
   cg: 'https://api.coingecko.com/api/v3/coins/pendle/market_chart?vs_currency=usd&days=365&interval=daily',
-  binanceKlines: (startMs) =>
-    `https://data-api.binance.vision/api/v3/klines?symbol=PENDLEUSDT&interval=1d&startTime=${startMs}&limit=1000`,
+  binanceKlines: (startMs, symbol = 'PENDLEUSDT') =>
+    `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=1d&startTime=${startMs}&limit=1000`,
   llamaCoins: (startUnix) =>
     `https://coins.llama.fi/chart/coingecko:pendle?start=${startUnix}&span=365&period=1d`,
   pendleMarketsEth: 'https://api-v2.pendle.finance/core/v1/1/markets?limit=100&is_active=true'
@@ -116,6 +116,19 @@ function readCache() {
 }
 function writeCache(p) { try { localStorage.setItem(CACHE_KEY, JSON.stringify(p)); } catch (_) {} }
 
+// Daily closes for a Binance symbol from startMs to today, 1000 candles per request.
+async function fetchDailyCloses(symbol, startMs) {
+  let out = [], from = startMs;
+  while (from < Date.now()) {
+    const page = await fetchWithRetry(ENDPOINTS.binanceKlines(from, symbol));
+    if (!Array.isArray(page) || !page.length) break;
+    out = out.concat(page.map((k) => [toUtcDate(k[0], true), Number(k[4])]));
+    if (page.length < 1000) break;
+    from = page[page.length - 1][0] + 86400000;
+  }
+  return out;
+}
+
 async function pullLiveApis(fallbackBase) {
   const startMs = Date.UTC(2023, 11, 15);
   const [tvlRaw, revRaw, feesRaw, marketsRaw, binK1] = await Promise.all([
@@ -211,7 +224,14 @@ async function pullLiveApis(fallbackBase) {
     marketsEth = list;
   }
 
-  return { fetchedAt: new Date().toISOString(), cgExactStart, anchorSupply, priorRevFees, dailyRaw, marketsEth, majors: fallbackBase?.majors, sourceMode: 'live' };
+  // PENDLE / ETH / BTC closes for the Buy / Sell Zones tab. Refreshed here too, so the zones never lag the
+  // rest of a live pull; on failure the previous copy is kept.
+  const majors = { ...(fallbackBase?.majors || {}) };
+  await Promise.all([['pendle', 'PENDLEUSDT'], ['eth', 'ETHUSDT'], ['btc', 'BTCUSDT']].map(async ([key, symbol]) => {
+    try { const closes = await fetchDailyCloses(symbol, Date.UTC(2023, 5, 1)); if (closes.length) majors[key] = closes; } catch (_) {}
+  }));
+
+  return { fetchedAt: new Date().toISOString(), cgExactStart, anchorSupply, priorRevFees, dailyRaw, marketsEth, majors, sourceMode: 'live' };
 }
 
 // ---------- Derived Metrics & Signals ----------
@@ -429,7 +449,7 @@ function computeHeat() {
   }
   if (!rows.length) return;
   const i = n - 1;
-  state.heat = { rows, levels: { sma20: sma(p, i, 20), sma50: sma(p, i, 50), sma200: sma(p, i, 200), hi365: ext(p, i, 365, Math.max), lo365: ext(p, i, 365, Math.min), ethSma200: sma(e, i, 200), btcSma200: sma(b, i, 200) } };
+  state.heat = { rows, staleDays: Math.round((Date.parse(lastDate) - Date.parse(rows[rows.length - 1].date)) / 86400000), levels: { sma20: sma(p, i, 20), sma50: sma(p, i, 50), sma200: sma(p, i, 200), hi365: ext(p, i, 365, Math.max), lo365: ext(p, i, 365, Math.min), ethSma200: sma(e, i, 200), btcSma200: sma(b, i, 200) } };
 }
 // Recency-weighted quantile: a day one HEAT_HALF_LIFE ago counts half as much as today.
 function weightedQuantile(pairs, q) {
@@ -1021,7 +1041,7 @@ function renderZonesTab() {
   document.getElementById('zone-score').textContent = `${count} / 12`;
   document.getElementById('zone-score').style.color = z.color;
   document.getElementById('zone-score-label').textContent = hot ? 'indicators flashing hot' : 'indicators flashing oversold';
-  document.getElementById('zone-date').textContent = `${cur.date} UTC close · PENDLE ${fmtPrice(cur.price)} · ${cur.nHigh} hot · average heat ${cur.heat.toFixed(0)}/100`;
+  document.getElementById('zone-date').textContent = `${cur.date} UTC close · PENDLE ${fmtPrice(cur.price)} · ${cur.nHigh} hot · average heat ${cur.heat.toFixed(0)}/100` + (h.staleDays > 1 ? ` · ⚠ ETH/BTC feed is ${h.staleDays} days behind, click Refresh` : '');
   let msg = '';
   if (mine && mine.med90 != null) msg += `Past days in this zone were followed by a median ${fmtPct(mine.med90)} over 90 days (${mine.win90.toFixed(0)}% positive, ${mine.episodes} separate episodes), with a typical worst dip of ${fmtPct(mine.dip90)} on the way. `;
   if (cur.zone === 'buy') msg += cur.ret14 > 0 ? `Price has turned up (${fmtPct(cur.ret14)} in 14 days).` : `Price is still falling (${fmtPct(cur.ret14)} in 14 days). Past buy zones lasted months in downtrends, so expect further dips.`;
