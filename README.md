@@ -18,3 +18,9 @@ Live, zero-auth web dashboard tracking Pendle's full 2023–present valuation cy
 node scripts/fetch-data.mjs
 npx serve .   # or: python3 -m http.server 8080
 ```
+
+## PVI (Pendle Valuation Index) Method
+- **Pillars:** P/S, MCap/TVL and inverse revenue yield on TVL, each turned into a percentile and weighted (default 50/30/20).
+- **De-noised inputs:** daily revenue is very lumpy (single days up to ~250× the median), so the PVI uses a 90-day run-rate in which each day is capped at 5× its trailing 90-day median. MCap and TVL are 7-day geometric means. The displayed "30d × 12" annualized revenue is unchanged.
+- **Causal ranks:** each day is ranked only against days up to itself (trailing 6M/1Y/2Y window, or expanding for ALL). The historical PVI line therefore carries no lookahead; the first 90 days are warm-up and are excluded from tests.
+- **Test:** the Backtest tab reports forward returns by PVI bucket and a Spearman IC vs. forward 30d/90d returns, with a circular-shift permutation p-value (daily rows overlap, so ~1,000 rows are only ~10 independent 90-day windows).

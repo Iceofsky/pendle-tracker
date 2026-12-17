@@ -1,6 +1,10 @@
 const CACHE_KEY = 'pendle_cycle_app_cache_v1';
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 const MIN_DATE = '2024-01-01'; // Exclude pre-2024 bootstrap noise
+const PVI_REV_DAYS = 90;    // Revenue run-rate window for PVI pillars
+const PVI_REV_CLIP = 5;     // Cap each day's revenue at 5x its trailing 90d median
+const PVI_SMOOTH_DAYS = 7;  // Geometric-mean window for MCap and TVL in PVI pillars
+const PVI_MIN_HIST = 90;    // Days of history before a PVI reading is treated as causal
 
 const ENDPOINTS = {
   staticFeed: './data/pendle.json',
@@ -259,21 +263,83 @@ function computeDerivedRows() {
     r.isSellZone = r.tvlVs90 !== null && r.tvlVs90 > 20 && r.pRet90 > 30;
   }
 
+  // --- PVI inputs, de-noised ---
+  // Daily revenue is extremely lumpy (single days up to ~250x the median). A raw 30d sum lets one
+  // spike swing P/S ~9x for exactly 30 days, then snap back. So the PVI uses a robust run-rate:
+  // each day is capped at PVI_REV_CLIP x its trailing 90d median, then averaged over 90 days.
+  // MCap and TVL use 7d geometric means to drop day-to-day price/TVL jitter.
+  const revSeries = rfDates.map((d) => rfMap.get(d).rev);
+  const trailMedian = (i, w) => quantile(revSeries.slice(Math.max(0, i - w + 1), i + 1).sort((a, b) => a - b), 0.5);
+  const clipped = revSeries.map((v, i) => Math.min(v, PVI_REV_CLIP * trailMedian(i, 90)));
+  const geoMean = (i, key, w) => { let s = 0, n = 0; for (let j = Math.max(0, i - w + 1); j <= i; j++) { s += Math.log(base[j][key]); n++; } return Math.exp(s / n); };
+  for (let i = 0; i < base.length; i++) {
+    const r = base[i], idx = rfIndex.get(r.date), from = Math.max(0, idx - PVI_REV_DAYS + 1);
+    let s = 0; for (let j = from; j <= idx; j++) s += clipped[j];
+    r.revRun = (s / (idx - from + 1)) * 365;
+    const mcapS = geoMean(i, 'mcap', PVI_SMOOTH_DAYS), tvlS = geoMean(i, 'tvl', PVI_SMOOTH_DAYS);
+    r.psCore = r.revRun > 0 ? mcapS / r.revRun : r.ps;
+    r.mtCore = mcapS / tvlS;
+    r.ryCore = r.revRun > 0 ? (r.revRun / tvlS) * 10000 : r.revYieldBps;
+  }
+
+  // --- PVI percentiles, strictly causal ---
+  // Each day is ranked only against days up to and including itself (trailing tfDays, or expanding for ALL),
+  // so the historical PVI line and its backtest carry no lookahead. The latest reading is unchanged by this.
+  // The first PVI_MIN_HIST days have too little history and are ranked against that first block (flagged as warm-up).
   const win = state.tfDays >= 9000 ? base : base.slice(-state.tfDays);
-  const psS = win.map((r) => r.ps).sort((a, b) => a - b);
-  const mtS = win.map((r) => r.mcapTvl).sort((a, b) => a - b);
-  const ryS = win.map((r) => r.revYieldBps).sort((a, b) => a - b);
+  const L = state.tfDays >= 9000 ? Infinity : state.tfDays;
   const wSum = (state.weights.ps + state.weights.mt + state.weights.ry) || 1;
   const w1 = state.weights.ps / wSum, w2 = state.weights.mt / wSum, w3 = state.weights.ry / wSum;
-  for (const r of base) {
-    r.pctPs = percentileRank(psS, r.ps);
-    r.pctMt = percentileRank(mtS, r.mcapTvl);
-    r.pctRyInv = 100 - percentileRank(ryS, r.revYieldBps);
+  const sorted = { ps: [], mt: [], ry: [] };
+  const ins = (a, x) => { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < x) lo = m + 1; else hi = m; } a.splice(lo, 0, x); };
+  const del = (a, x) => { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < x) lo = m + 1; else hi = m; } a.splice(lo, 1); };
+  const warm = Math.min(PVI_MIN_HIST, base.length);
+  for (let i = 0; i < warm; i++) { ins(sorted.ps, base[i].psCore); ins(sorted.mt, base[i].mtCore); ins(sorted.ry, base[i].ryCore); }
+  for (let i = 0; i < base.length; i++) {
+    const r = base[i];
+    if (i >= warm) {
+      ins(sorted.ps, r.psCore); ins(sorted.mt, r.mtCore); ins(sorted.ry, r.ryCore);
+      const out = i - L;
+      if (out >= 0) { const o = base[out]; del(sorted.ps, o.psCore); del(sorted.mt, o.mtCore); del(sorted.ry, o.ryCore); }
+    }
+    r.pviWarmup = i < warm;
+    r.pctPs = percentileRank(sorted.ps, r.psCore);
+    r.pctMt = percentileRank(sorted.mt, r.mtCore);
+    r.pctRyInv = 100 - percentileRank(sorted.ry, r.ryCore);
     r.pvi = w1 * r.pctPs + w2 * r.pctMt + w3 * r.pctRyInv;
   }
 
   state.rowsAll = base;
   state.rowsWindow = win;
+}
+
+// ---------- PVI Predictive Test ----------
+// Spearman rank correlation (IC) between PVI and forward log price return. Because daily rows overlap
+// (a 90d forward window shares 89 days with the next row), significance comes from a circular-shift
+// permutation test that keeps both series' autocorrelation intact, not from the row count.
+function rankVals(a) {
+  const idx = a.map((v, i) => [v, i]).sort((x, y) => x[0] - y[0]), r = new Array(a.length);
+  for (let i = 0; i < idx.length;) { let j = i; while (j + 1 < idx.length && idx[j + 1][0] === idx[i][0]) j++; for (let k = i; k <= j; k++) r[idx[k][1]] = (i + j) / 2; i = j + 1; }
+  return r;
+}
+function spearman(x, y) {
+  const n = x.length; if (n < 10) return NaN;
+  const rx = rankVals(x), ry = rankVals(y), mu = (n - 1) / 2;
+  let sxy = 0, sxx = 0, syy = 0;
+  for (let i = 0; i < n; i++) { const a = rx[i] - mu, b = ry[i] - mu; sxy += a * b; sxx += a * a; syy += b * b; }
+  return sxy / Math.sqrt(sxx * syy);
+}
+function pviPredictiveTest(rows, h) {
+  const pts = rows.filter((r) => !r.pviWarmup && r['fwd' + h] != null);
+  const x = pts.map((r) => r.pvi), y = pts.map((r) => Math.log(1 + r['fwd' + h] / 100));
+  const ic = spearman(x, y);
+  let ge = 0, n = 0;
+  for (let s = h; s < y.length - h; s += 3) {
+    const ys = y.map((_, i) => y[(i + s) % y.length]);
+    if (Math.abs(spearman(x, ys)) >= Math.abs(ic)) ge++;
+    n++;
+  }
+  return { ic, p: n ? ge / n : NaN, days: pts.length, indep: Math.floor(pts.length / h) };
 }
 
 function getCliffSummary() {
@@ -620,19 +686,19 @@ function renderValuationTab() {
   document.getElementById('weights-label').textContent = `${w1}% / ${w2}% / ${w3}%`;
   const c1 = cssVar('--chart-1', '#38bdf8'), c2 = cssVar('--chart-2', '#a78bfa'), c3 = cssVar('--chart-3', '#10b981'), c4 = cssVar('--chart-4', '#f59e0b');
   document.getElementById('pillar-bars').innerHTML = [
-    { name: `P/S (${fmtMult(curr.ps)})`, pct: curr.pctPs, col: c1 },
-    { name: `MCap/TVL (${fmtMult(curr.mcapTvl, 3)})`, pct: curr.pctMt, col: c2 },
-    { name: `Inv. Rev Yield (${curr.revYieldBps.toFixed(0)} bps)`, pct: curr.pctRyInv, col: c3 }
+    { name: `P/S · 90d robust rev (${fmtMult(curr.psCore)})`, pct: curr.pctPs, col: c1 },
+    { name: `MCap/TVL · 7d avg (${fmtMult(curr.mtCore, 3)})`, pct: curr.pctMt, col: c2 },
+    { name: `Inv. Rev Yield · 90d (${curr.ryCore.toFixed(0)} bps)`, pct: curr.pctRyInv, col: c3 }
   ].map((p) => `<div class="space-y-1"><div class="flex justify-between text-xs tabular-nums"><span>${p.name}</span><span class="font-medium">${p.pct.toFixed(0)}/100</span></div><div class="h-1.5 w-full rounded-full bg-[var(--background)] overflow-hidden"><div class="h-full rounded-full" style="width:${Math.max(2, p.pct).toFixed(1)}%; background:${p.col}"></div></div></div>`).join('');
 
-  const psMed = quantile(rows.map((r) => r.ps).sort((a, b) => a - b), 0.5);
-  const mtMed = quantile(rows.map((r) => r.mcapTvl).sort((a, b) => a - b), 0.5);
+  const psSorted = rows.map((r) => r.ps).sort((a, b) => a - b), mtSorted = rows.map((r) => r.mcapTvl).sort((a, b) => a - b);
+  const psMed = quantile(psSorted, 0.5), mtMed = quantile(mtSorted, 0.5);
   document.getElementById('kpi-grid').innerHTML = [
     { t: 'PENDLE Price', m: fmtPrice(curr.price), s1: `30D ${fmtPct(((curr.price / prev30.price) - 1) * 100)}`, s2: `MCap ${fmtUsd(curr.mcap)}` },
     { t: 'Protocol TVL', m: fmtUsd(curr.tvl), s1: `30D ${fmtPct(((curr.tvl / prev30.tvl) - 1) * 100)}`, s2: `High ${fmtUsd(Math.max(...rows.map((r) => r.tvl)))}` },
     { t: 'Annualized Rev', m: fmtUsd(curr.revAnn), s1: `30d ${fmtUsd(curr.rev30)}`, s2: `Day ${fmtUsd(curr.rev)}` },
-    { t: 'P/S (Ann. Rev)', m: fmtMult(curr.ps), s1: `Med ${fmtMult(psMed)}`, s2: `Pctile ${curr.pctPs.toFixed(0)}th` },
-    { t: 'MCap / TVL', m: fmtMult(curr.mcapTvl, 3), s1: `Med ${fmtMult(mtMed, 3)}`, s2: `Pctile ${curr.pctMt.toFixed(0)}th` },
+    { t: 'P/S (Ann. Rev)', m: fmtMult(curr.ps), s1: `Med ${fmtMult(psMed)}`, s2: `Pctile ${percentileRank(psSorted, curr.ps).toFixed(0)}th` },
+    { t: 'MCap / TVL', m: fmtMult(curr.mcapTvl, 3), s1: `Med ${fmtMult(mtMed, 3)}`, s2: `Pctile ${percentileRank(mtSorted, curr.mcapTvl).toFixed(0)}th` },
     { t: 'Rev Yield / TVL', m: `${curr.revYieldBps.toFixed(1)} bps`, s1: `${(curr.revYieldBps / 100).toFixed(2)}% Ann.`, s2: `Capture ${curr.takeRate.toFixed(1)}%` }
   ].map((k) => `<div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5 flex flex-col justify-between gap-2"><div class="text-xs text-[var(--muted-foreground)]">${k.t}</div><div class="text-xl font-semibold tabular-nums">${k.m}</div><div class="flex justify-between text-xs text-[var(--muted-foreground)] pt-1 border-t border-[var(--border)] tabular-nums"><span>${k.s1}</span><span>${k.s2}</span></div></div>`).join('');
 
@@ -752,6 +818,7 @@ function renderCliffsTab() {
 }
 
 // ---------- TAB 4: BACKTEST PROOF ----------
+let pviTestCache = { key: null };
 function renderBacktestTab() {
   const rows = state.rowsAll;
   if (!rows.length) return;
@@ -770,7 +837,10 @@ function renderBacktestTab() {
     { name: 'Red Top: TVL > +20% & Price 90d > +30%', kind: 'bad', fn: (r) => r.isSellZone },
     { name: 'Watchlist: TVL < -15% vs 90d SMA', kind: 'ok', fn: (r) => r.tvlVs90 < -15 },
     { name: 'Watchlist: Price 90d < -30%', kind: 'ok', fn: (r) => r.pRet90 < -30 },
-    { name: 'Green Buy: TVL < -15% & P90d < -25% & P14d > 0%', kind: 'good', fn: (r) => r.isBuyZone }
+    { name: 'Green Buy: TVL < -15% & P90d < -25% & P14d > 0%', kind: 'good', fn: (r) => r.isBuyZone },
+    { name: 'PVI ≤ 35 (cheap, causal ranks)', kind: 'n', fn: (r) => !r.pviWarmup && r.pvi <= 35 },
+    { name: 'PVI 35–65 (mid)', kind: 'n', fn: (r) => !r.pviWarmup && r.pvi > 35 && r.pvi < 65 },
+    { name: 'PVI ≥ 65 (rich, causal ranks)', kind: 'n', fn: (r) => !r.pviWarmup && r.pvi >= 65 }
   ];
   const cell = (arr) => {
     const v = arr.filter((x) => x !== null).sort((a, b) => a - b);
@@ -784,6 +854,15 @@ function renderBacktestTab() {
     const cls = rl.kind === 'good' ? 'font-semibold text-[#10b981]' : rl.kind === 'bad' ? 'text-[#ef4444]' : '';
     return `<tr class="hover:bg-[var(--background)]"><td class="py-2 pr-3 ${cls}">${rl.name}</td><td class="py-2 px-2.5 text-right text-[var(--muted-foreground)]">${m.length}</td>${cell(m.map((r) => r.fwd30))}${cell(m.map((r) => r.fwd60))}${cell(m.map((r) => r.fwd90))}</tr>`;
   }).join('');
+
+  const key = [state.weights.ps, state.weights.mt, state.weights.ry, state.tfDays, state.btScope, scope.length, scope[scope.length - 1]?.date].join('|');
+  if (pviTestCache.key !== key) pviTestCache = { key, t30: pviPredictiveTest(scope, 30), t90: pviPredictiveTest(scope, 90) };
+  const { t30, t90 } = pviTestCache;
+  const fmtT = (t, h) => `${h}d IC ${isFinite(t.ic) ? (t.ic >= 0 ? '+' : '') + t.ic.toFixed(2) : '--'} (p = ${isFinite(t.p) ? t.p.toFixed(2) : '--'}, ~${t.indep} independent ${h}d windows)`;
+  const sig = t90.p < 0.05 && t90.ic < 0;
+  document.getElementById('bt-pvi-stat').innerHTML = `<strong class="text-[var(--foreground)]">PVI predictive test:</strong> ${fmtT(t30, 30)} · ${fmtT(t90, 90)}. ` +
+    `A working value index should show a <em>negative</em> IC (high PVI → weaker forward returns) with p &lt; 0.05. ` +
+    (sig ? '<span class="text-[#10b981] font-medium">The current weights pass on 90d.</span>' : '<span class="text-[#f59e0b] font-medium">Not yet: read the PVI as a descriptive gauge, not a timing signal.</span>');
 
   const cliffs = [];
   let lastI = -999;
@@ -884,10 +963,10 @@ function renderAll() {
 
 function exportCsv() {
   if (!state.rowsAll.length) return;
-  const h = ['date_utc','price_usd','mcap_usd','tvl_usd','daily_rev_usd','rev_ann_usd','ps_ratio','mcap_tvl','tvl_vs_90d_pct','price_90d_pct','price_14d_pct','pvi_score'];
+  const h = ['date_utc','price_usd','mcap_usd','tvl_usd','daily_rev_usd','rev_ann_usd','rev_run_robust_usd','ps_ratio','mcap_tvl','tvl_vs_90d_pct','price_90d_pct','price_14d_pct','pvi_score'];
   const lines = [h.join(',')];
   for (const r of state.rowsAll) {
-    lines.push([r.date, r.price.toFixed(4), r.mcap.toFixed(0), r.tvl.toFixed(0), r.rev.toFixed(0), r.revAnn.toFixed(0), r.ps.toFixed(2), r.mcapTvl.toFixed(4), r.tvlVs90?.toFixed(2) ?? '', r.pRet90?.toFixed(2) ?? '', r.pRet14?.toFixed(2) ?? '', r.pvi.toFixed(1)].join(','));
+    lines.push([r.date, r.price.toFixed(4), r.mcap.toFixed(0), r.tvl.toFixed(0), r.rev.toFixed(0), r.revAnn.toFixed(0), r.revRun.toFixed(0), r.ps.toFixed(2), r.mcapTvl.toFixed(4), r.tvlVs90?.toFixed(2) ?? '', r.pRet90?.toFixed(2) ?? '', r.pRet14?.toFixed(2) ?? '', r.pvi.toFixed(1)].join(','));
   }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));

@@ -183,7 +183,7 @@
           <div class="flex items-center justify-between gap-2">
             <div>
               <div class="text-xs font-medium text-[var(--muted-foreground)] uppercase tracking-wider">Pendle Valuation Index (PVI)</div>
-              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">0 = Cheap vs Window · 100 = Expensive</div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">0 = Cheap vs Trailing Window · 100 = Expensive · 90d robust revenue, 7d MCap/TVL</div>
             </div>
             <span id="regime-pill" class="px-2.5 py-1 rounded-full text-xs font-semibold tabular-nums">--</span>
           </div>
@@ -362,6 +362,7 @@
             <tbody id="bt-rules-tbody" class="divide-y divide-[var(--border)]"></tbody>
           </table>
         </div>
+        <p id="bt-pvi-stat" class="text-xs text-[var(--muted-foreground)] leading-relaxed"></p>
       </div>
 
       <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
