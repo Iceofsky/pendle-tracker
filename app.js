@@ -29,6 +29,7 @@ const state = {
   ovLogPrice: false,
   logPrice: false,
   zoneLogPrice: true,
+  zoneCoin: 'btc',
   heat: null,
   logPs: false,
   btScope: 'mature',
@@ -65,6 +66,7 @@ function fmtUsd(v) {
   return sign + '$' + abs.toFixed(2);
 }
 const fmtPrice = (v) => (v == null || !isFinite(v)) ? '--' : '$' + (v >= 10 ? v.toFixed(2) : v.toFixed(v < 2 ? 4 : 2));
+const fmtAxisPrice = (v) => (v >= 1000 ? '$' + (v / 1000).toFixed(v >= 10000 ? 0 : 1) + 'k' : fmtPrice(v));
 const fmtPct = (v, signed = true) => (v == null || !isFinite(v)) ? '--' : (signed && v > 0 ? '+' : '') + v.toFixed(1) + '%';
 const fmtMult = (v, dec = 1) => (v == null || !isFinite(v)) ? '--' : v.toFixed(dec) + 'x';
 
@@ -227,8 +229,8 @@ async function pullLiveApis(fallbackBase) {
   // PENDLE / ETH / BTC closes for the Buy / Sell Zones tab. Refreshed here too, so the zones never lag the
   // rest of a live pull; on failure the previous copy is kept.
   const majors = { ...(fallbackBase?.majors || {}) };
-  await Promise.all([['pendle', 'PENDLEUSDT'], ['eth', 'ETHUSDT'], ['btc', 'BTCUSDT']].map(async ([key, symbol]) => {
-    try { const closes = await fetchDailyCloses(symbol, Date.UTC(2023, 5, 1)); if (closes.length) majors[key] = closes; } catch (_) {}
+  await Promise.all(MAJOR_FEEDS.map(async ([key, symbol, startMs]) => {
+    try { const closes = await fetchDailyCloses(symbol, startMs); if (closes.length) majors[key] = closes; } catch (_) {}
   }));
 
   return { fetchedAt: new Date().toISOString(), cgExactStart, anchorSupply, priorRevFees, dailyRaw, marketsEth, majors, sourceMode: 'live' };
@@ -395,6 +397,10 @@ const ZONES = {
 // The rule above (12 indicators, 20/80 flash levels, 9 / 5 / 3 counts) was frozen on this date and must not be
 // re-tuned. Signals from this date on are a true forward test; earlier ones were used to design the rule.
 const RULE_LOCKED = '2026-12-17';
+// Daily closes pulled from Binance. PENDLE needs history from mid-2023; the other coins go back further so
+// their own zones have several cycles behind them.
+const MAJOR_FEEDS = [['pendle', 'PENDLEUSDT', Date.UTC(2023, 5, 1)], ['eth', 'ETHUSDT', Date.UTC(2021, 0, 1)], ['btc', 'BTCUSDT', Date.UTC(2021, 0, 1)], ['uni', 'UNIUSDT', Date.UTC(2021, 0, 1)], ['tao', 'TAOUSDT', Date.UTC(2021, 0, 1)]];
+const ZONE_COINS = [{ key: 'btc', sym: 'BTC' }, { key: 'eth', sym: 'ETH' }, { key: 'uni', sym: 'UNI' }, { key: 'tao', sym: 'TAO' }];
 // Masked test of the locked rule (research run 2026-12-17, local top/bottom = extreme close within 30 days either side,
 // caught = zone on within 7 days). other = 8 tokens the rule was never fitted to; pendle = rule re-chosen monthly from past data only.
 const MASKED_TEST = {
@@ -489,6 +495,78 @@ function computeHeat() {
   if (!rows.length) return;
   const i = n - 1;
   state.heat = { rows, pivots: zonePivots(rows), staleDays: Math.round((Date.parse(lastDate) - Date.parse(rows[rows.length - 1].date)) / 86400000), levels: { sma20: sma(p, i, 20), sma50: sma(p, i, 50), sma200: sma(p, i, 200), hi365: ext(p, i, 365, Math.max), lo365: ext(p, i, 365, Math.min), ethSma200: sma(e, i, 200), btcSma200: sma(b, i, 200) } };
+}
+// The same confluence rule for other coins, in the form it was cross-tested: the 6 price indicators plus the
+// ETH / BTC backdrop ones that are not the coin itself (no TVL / revenue). Counts keep the locked proportions:
+// buy at 75% of indicators oversold, sell at 25% hot. Percentiles are causal (each day ranked on its own past).
+let coinZoneCache = {};
+function computeCoinZones(key) {
+  const mj = state.rawDataset?.majors, src = mj?.[key];
+  if (!src?.length || !mj?.eth?.length || !mj?.btc?.length || !state.rowsAll.length) return null;
+  const lastDate = state.rowsAll[state.rowsAll.length - 1].date, ck = `${key}|${src.length}|${lastDate}`;
+  if (coinZoneCache[key]?.ck === ck) return coinZoneCache[key];
+  const P = src.filter((r) => r[0] <= lastDate), E = new Map(mj.eth), B = new Map(mj.btc);
+  const D = P.map((r) => r[0]), p = P.map((r) => r[1]), n = D.length, lp = p.map(Math.log);
+  const e = D.map((d) => E.get(d) ?? null), b = D.map((d) => B.get(d) ?? null);
+  const sma = (a, i, w) => { if (i < w - 1) return null; let t = 0; for (let j = i - w + 1; j <= i; j++) { if (a[j] == null) return null; t += a[j]; } return t / w; };
+  const sdev = (a, i, w) => { const m = sma(a, i, w); if (m == null) return null; let t = 0; for (let j = i - w + 1; j <= i; j++) t += (a[j] - m) ** 2; return Math.sqrt(t / w); };
+  const roc = (a, i, h) => (i >= h && a[i] != null && a[i - h] != null && a[i - h] > 0 ? Math.log(a[i] / a[i - h]) : null);
+  const ratio = (a, i, w) => { const m = sma(a, i, w); return m ? a[i] / m : null; };
+  const ext = (a, i, w, fn) => fn(...a.slice(Math.max(0, i - w + 1), i + 1));
+  const rsi = (() => { const o = new Array(n).fill(null); let g = 0, l = 0; for (let i = 1; i < n; i++) { const c = p[i] - p[i - 1], u = Math.max(c, 0), d = Math.max(-c, 0); if (i <= 14) { g += u / 14; l += d / 14; } else { g = (g * 13 + u) / 14; l = (l * 13 + d) / 14; } if (i >= 14) o[i] = 100 - 100 / (1 + g / (l || 1e-12)); } return o; })();
+  const raw = [
+    ['RSI 14d', (i) => rsi[i]],
+    ['Bollinger %B 20d', (i) => { const m = sma(p, i, 20), sd = sdev(p, i, 20); return m && sd ? (p[i] - (m - 2 * sd)) / (4 * sd) : null; }],
+    ['Price / 200d average', (i) => ratio(p, i, 200)],
+    ['Z-score vs 200d', (i) => { const m = sma(lp, i, 200), sd = sdev(lp, i, 200); return m != null && sd ? (lp[i] - m) / sd : null; }],
+    ['Position in 365d range', (i) => { if (i < 180) return null; const lo = Math.log(ext(p, i, 365, Math.min)), hi = Math.log(ext(p, i, 365, Math.max)); return (lp[i] - lo) / ((hi - lo) || 1); }],
+    ['Drawdown from 365d high', (i) => (i < 180 ? null : p[i] / ext(p, i, 365, Math.max) - 1)]
+  ];
+  if (key !== 'btc') raw.push(['BTC / 200d average', (i) => ratio(b, i, 200)]);
+  if (key !== 'btc' && key !== 'eth') raw.push(['ETH / 200d average', (i) => ratio(e, i, 200)], ['ETH 90d return', (i) => roc(e, i, 90)]);
+  if (key === 'eth') raw.push(['BTC 90d return', (i) => roc(b, i, 90)]);
+  const K = raw.length, buyN = Math.ceil(K * 0.75), sellN = Math.ceil(K * 0.25), watchN = Math.ceil(K * 5 / 12);
+  const pct = raw.map(([, f]) => {
+    const sorted = [], o = new Array(n).fill(null);
+    for (let i = 0; i < n; i++) {
+      const v = f(i); if (v == null || !isFinite(v)) continue;
+      let lo = 0, hi = sorted.length; while (lo < hi) { const m = (lo + hi) >> 1; if (sorted[m] < v) lo = m + 1; else hi = m; }
+      sorted.splice(lo, 0, v);
+      if (sorted.length >= HEAT_MIN_OBS) o[i] = ((lo + 0.5) / sorted.length) * 100;
+    }
+    return o;
+  });
+  const rows = [];
+  for (let i = 0; i < n; i++) {
+    if (pct.some((c) => c[i] == null)) continue;
+    const nLow = pct.filter((c) => c[i] < FLASH_LOW).length, nHigh = pct.filter((c) => c[i] > FLASH_HIGH).length;
+    rows.push({ date: D[i], price: p[i], nLow, nHigh, zone: nHigh >= sellN ? 'sell' : nLow >= buyN ? 'buy' : nLow >= watchN ? 'watch' : 'neutral', fwd90: i + 90 < n ? ((p[i + 90] / p[i]) - 1) * 100 : null });
+  }
+  if (rows.length < 60) return null;
+  return (coinZoneCache[key] = { ck, rows, pivots: zonePivots(rows), K, buyN, sellN, watchN, names: raw.map((r) => r[0]) });
+}
+function renderCoinZones() {
+  const coin = ZONE_COINS.find((c) => c.key === state.zoneCoin) || ZONE_COINS[0], h = computeCoinZones(coin.key);
+  document.getElementById('coin-tabs').innerHTML = ZONE_COINS.map((c) => `<button data-coin="${c.key}" class="px-3 py-1 rounded-md text-xs font-medium border ${c.key === coin.key ? 'bg-[var(--foreground)] text-[var(--background)] border-[var(--foreground)]' : 'border-[var(--border)] text-[var(--muted-foreground)]'}">${c.sym}</button>`).join('');
+  const body = document.getElementById('coin-body'), empty = document.getElementById('coin-empty');
+  body.classList.toggle('hidden', !h); empty.classList.toggle('hidden', Boolean(h));
+  if (!h) { empty.textContent = `${coin.sym} prices are not loaded yet. They arrive with the next data refresh (hourly), or press Refresh.`; return; }
+  const all = h.rows, rows = state.tfDays >= 9000 ? all : all.slice(-state.tfDays), cur = all[all.length - 1], z = ZONES[cur.zone];
+  const pill = document.getElementById('coin-pill'); pill.textContent = z.label; pill.style.color = z.color; pill.style.background = z.bg;
+  document.getElementById('coin-now').innerHTML = `<strong class="text-[var(--foreground)]">${coin.sym} ${fmtPrice(cur.price)}</strong> on ${cur.date}: ${cur.nLow} of ${h.K} indicators oversold, ${cur.nHigh} hot. Buy zone needs ${h.buyN}+ oversold, sell zone ${h.sellN}+ hot.`;
+  const readout = (r) => { const rz = ZONES[r.zone]; document.getElementById('coin-hover-val').innerHTML = `${r.date}: ${fmtPrice(r.price)} · <span style="color:${rz.color}">${rz.label}</span> · ${r.nLow} oversold, ${r.nHigh} hot${r.fwd90 != null ? ` · next 90 days ${fmtPct(r.fwd90)}` : ''}`; };
+  readout(cur);
+  const off = all.length - rows.length;
+  renderDualChart('chart-coin', {
+    data: rows, height: 320, leftFmt: fmtAxisPrice, leftLog: state.zoneLogPrice, rightMin: 0, rightMax: h.K * 3, rightFmt: (v) => (v <= h.K ? v.toFixed(0) : ''),
+    leftSeries: [{ accessor: (r) => r.price, color: ZONES.neutral.color, width: 2.6, colorFn: (r) => ZONES[r.zone].color }],
+    markers: h.pivots.filter((v) => v.i >= off).map((v) => ({ index: v.i - off, value: v.price, dir: v.type === 'bottom' ? 'up' : 'down', stroke: v.type === 'bottom' ? ZONES.buy.color : ZONES.sell.color, fill: v.caught ? (v.type === 'bottom' ? ZONES.buy.color : ZONES.sell.color) : 'var(--card)' })),
+    rightSeries: [{ accessor: (r) => r.nLow, color: '#10b981', type: 'bars' }],
+    onHover: readout, onLeave: () => readout(cur)
+  });
+  const side = (type) => { const pv = h.pivots.filter((v) => v.type === type); return `${pv.filter((v) => v.caught).length} of ${pv.length}`; };
+  const share = (zk) => Math.round((all.filter((r) => r.zone === zk).length / all.length) * 100);
+  document.getElementById('coin-note').innerHTML = `Since ${all[0].date}: sell zone was on at <strong style="color:${ZONES.sell.color}">${side('top')} local tops</strong>, buy zone at <strong style="color:${ZONES.buy.color}">${side('bottom')} local bottoms</strong>. For scale: the sell zone is on ${share('sell')}% of days and the buy zone ${share('buy')}%, so a zone that is on often catches more turns by default. Uses ${h.K} indicators: ${h.names.join(', ')}. No TVL or revenue here, so this is a price-and-market read only.${coin.key === 'tao' ? ' TAO has a short history and was not part of the 8-token test above.' : ''}`;
 }
 // Recency-weighted quantile: a day one HEAT_HALF_LIFE ago counts half as much as today.
 function weightedQuantile(pairs, q) {
@@ -754,19 +832,6 @@ function renderDualChart(containerId, opts) {
   if (opts.bands) for (const b of opts.bands) {
     svg += `<rect x="${pad.left}" y="${yLeft(b.to).toFixed(1)}" width="${cw}" height="${Math.max(0, yLeft(b.from) - yLeft(b.to)).toFixed(1)}" fill="${b.fill}" />`;
     if (b.label) svg += `<text x="${pad.left + 8}" y="${(b.labelAt === 'bottom' ? yLeft(b.from) - 7 : yLeft(b.to) + 15).toFixed(1)}" font-size="11" font-weight="600" fill="${b.labelColor || mutedCol}" opacity="0.9">${b.label}</text>`;
-  }
-  // Optional split in time: everything before opts.xSplit.date is shaded and labelled (e.g. history a rule was designed on).
-  if (opts.xSplit) {
-    const k = data.findIndex((r) => r.date >= opts.xSplit.date), xs = k < 0 ? W - pad.right : xPos(k);
-    if (xs > pad.left) {
-      svg += `<rect x="${pad.left}" y="${pad.top}" width="${(xs - pad.left).toFixed(1)}" height="${ch}" fill="${mutedCol}" opacity="0.07" />`;
-      svg += `<text x="${pad.left + 8}" y="${pad.top + 14}" font-size="11" font-weight="600" fill="${mutedCol}">${opts.xSplit.before}</text>`;
-    }
-    if (k >= 0) {
-      svg += `<line x1="${xs.toFixed(1)}" y1="${pad.top}" x2="${xs.toFixed(1)}" y2="${pad.top + ch}" stroke="${opts.xSplit.color || mutedCol}" stroke-width="1.2" stroke-dasharray="5 4" />`;
-      const room = W - pad.right - xs > 150;
-      svg += `<text x="${(xs + (room ? 6 : -6)).toFixed(1)}" y="${pad.top + (room ? 14 : 30)}" text-anchor="${room ? 'start' : 'end'}" font-size="11" font-weight="600" fill="${opts.xSplit.color || mutedCol}">${opts.xSplit.after}</text>`;
-    }
   }
   const leftAxisCol = opts.rightSeries?.length ? opts.leftSeries[0].color : mutedCol;
   const rightAxisCol = opts.rightSeries?.length ? opts.rightSeries[0].color : mutedCol;
@@ -1132,7 +1197,6 @@ function renderZonesTab() {
     leftSeries: [{ accessor: (r) => r.price, color: ZONES.neutral.color, width: 2.6, colorFn: (r) => ZONES[r.zone].color }],
     // Triangles mark real local bottoms (below the line) and tops (above). Filled = the zone was on, hollow = missed.
     markers: h.pivots.map((v) => ({ index: v.i - (all.length - rows.length), value: v.price, dir: v.type === 'bottom' ? 'up' : 'down', stroke: v.type === 'bottom' ? ZONES.buy.color : ZONES.sell.color, fill: v.caught ? (v.type === 'bottom' ? ZONES.buy.color : ZONES.sell.color) : 'var(--card)' })),
-    xSplit: { date: RULE_LOCKED, before: 'Rule was designed on this history', after: 'Forward test →', color: '#10b981' },
     rightSeries: [{ accessor: (r) => r.nLow, color: '#10b981', type: 'bars' }],
     onHover: readout, onLeave: () => readout(cur)
   });
@@ -1159,16 +1223,16 @@ function renderZonesTab() {
     card(ZONES.sell, MASKED_TEST.top, 'top', 'Sell', `${MASKED_TEST.top.move}% higher`) + card(ZONES.buy, MASKED_TEST.bottom, 'bottom', 'Buy', `${Math.abs(MASKED_TEST.bottom.move)}% lower`);
   document.getElementById('zone-pivots-tbody').innerHTML = [...h.pivots].reverse().map((v) => {
     const c = v.type === 'bottom' ? ZONES.buy.color : ZONES.sell.color;
-    return `<tr><td class="py-1.5 pr-3">${v.date >= RULE_LOCKED ? '<span class="px-1.5 py-0.5 rounded text-[#10b981] bg-[rgba(16,185,129,0.14)] font-medium">Forward test</span>' : '<span class="px-1.5 py-0.5 rounded text-[var(--muted-foreground)] bg-[var(--card)]">Before lock</span>'}</td><td class="py-1.5 px-2.5 font-medium" style="color:${c}">${v.type === 'bottom' ? '▲ Bottom' : '▼ Top'}</td><td class="py-1.5 px-2.5 font-mono">${v.date}</td><td class="py-1.5 px-2.5 text-right">${fmtPrice(v.price)}</td><td class="py-1.5 px-2.5 text-right">${v.lights}/12 ${v.type === 'bottom' ? 'oversold' : 'hot'}</td><td class="py-1.5 px-2.5 font-semibold" style="color:${v.caught ? c : 'var(--muted-foreground)'}">${v.caught ? 'Caught' : 'Missed'}</td><td class="py-1.5 px-2.5 text-[var(--muted-foreground)]">${v.caught && v.firstDate ? `${v.firstDate} · ${v.lead}d early at ${fmtPrice(v.firstPrice)}` : '—'}</td><td class="py-1.5 pl-2.5 text-right">${v.caught && v.firstPrice ? fmtPct(((v.price / v.firstPrice) - 1) * 100) : '—'}</td></tr>`;
+    return `<tr><td class="py-1.5 pr-3 font-medium" style="color:${c}">${v.type === 'bottom' ? '▲ Bottom' : '▼ Top'}</td><td class="py-1.5 px-2.5 font-mono">${v.date}</td><td class="py-1.5 px-2.5 text-right">${fmtPrice(v.price)}</td><td class="py-1.5 px-2.5 text-right">${v.lights}/12 ${v.type === 'bottom' ? 'oversold' : 'hot'}</td><td class="py-1.5 px-2.5 font-semibold" style="color:${v.caught ? c : 'var(--muted-foreground)'}">${v.caught ? 'Caught' : 'Missed'}</td><td class="py-1.5 px-2.5 text-[var(--muted-foreground)]">${v.caught && v.firstDate ? `${v.firstDate} · ${v.lead}d early at ${fmtPrice(v.firstPrice)}` : '—'}</td><td class="py-1.5 pl-2.5 text-right">${v.caught && v.firstPrice ? fmtPct(((v.price / v.firstPrice) - 1) * 100) : '—'}</td></tr>`;
   }).join('');
 
   const trips = zoneRoundTrips(all), fwdTrips = trips.filter((t) => t.forward);
   const pc = (v) => `<span style="color:${v >= 0 ? '#10b981' : '#ef4444'}">${fmtPct(v)}</span>`;
-  const tripRow = (t) => `<tr><td class="py-1.5 pr-3">${t.forward ? '<span class="px-1.5 py-0.5 rounded text-[#10b981] bg-[rgba(16,185,129,0.14)] font-medium">Forward test</span>' : '<span class="px-1.5 py-0.5 rounded text-[var(--muted-foreground)] bg-[var(--background)]">Before lock</span>'}</td><td class="py-1.5 px-2.5 font-mono">${t.buyDate}</td><td class="py-1.5 px-2.5 text-right">${fmtPrice(t.buyPrice)}</td><td class="py-1.5 px-2.5 font-mono">${t.open ? '<span class="text-[#f59e0b]">still open</span>' : t.sellDate}</td><td class="py-1.5 px-2.5 text-right">${fmtPrice(t.sellPrice)}</td><td class="py-1.5 px-2.5 text-right font-semibold">${pc(t.ret)}</td><td class="py-1.5 px-2.5 text-right text-[var(--muted-foreground)]">${t.days}d</td><td class="py-1.5 pl-2.5 text-right">${pc(t.worst)}</td></tr>`;
-  document.getElementById('zone-trips-tbody').innerHTML = trips.map(tripRow).join('') || '<tr><td colspan="8" class="py-2 text-[var(--muted-foreground)]">No round trips yet.</td></tr>';
-  document.getElementById('zone-trips-note').innerHTML = `<strong class="text-[var(--foreground)]">Rule locked ${RULE_LOCKED}.</strong> ` +
-    (fwdTrips.length ? `${fwdTrips.length} buy signal${fwdTrips.length > 1 ? 's' : ''} since the lock: these are true predictions.` : `No new buy signal since the lock yet. The first one will appear here tagged “Forward test”.`) +
-    ` Rows tagged “Before lock” come from the history the rule was designed on, so they flatter it.`;
+  const tripRow = (t) => `<tr><td class="py-1.5 pr-3 font-mono">${t.buyDate}</td><td class="py-1.5 px-2.5 text-right">${fmtPrice(t.buyPrice)}</td><td class="py-1.5 px-2.5 font-mono">${t.open ? '<span class="text-[#f59e0b]">still open</span>' : t.sellDate}</td><td class="py-1.5 px-2.5 text-right">${fmtPrice(t.sellPrice)}</td><td class="py-1.5 px-2.5 text-right font-semibold">${pc(t.ret)}</td><td class="py-1.5 px-2.5 text-right text-[var(--muted-foreground)]">${t.days}d</td><td class="py-1.5 pl-2.5 text-right">${pc(t.worst)}</td></tr>`;
+  document.getElementById('zone-trips-tbody').innerHTML = trips.map(tripRow).join('') || '<tr><td colspan="7" class="py-2 text-[var(--muted-foreground)]">No round trips yet.</td></tr>';
+  document.getElementById('zone-trips-note').innerHTML = `<strong class="text-[var(--foreground)]">Rule fixed since ${RULE_LOCKED}.</strong> ` +
+    (fwdTrips.length ? `${fwdTrips.length} buy signal${fwdTrips.length > 1 ? 's' : ''} came after that date: these are true predictions.` : 'Trips bought after that date are true predictions; earlier ones come from the history the rule was built on, so they flatter it.');
+  renderCoinZones();
 
   document.getElementById('zone-comps-tbody').innerHTML = HEAT_FAMILIES.map((f) => f.comps.map(([name, k, fmt], j) => {
     const c = cur.comps[k], st = c.pct < FLASH_LOW ? ['Oversold', '#10b981'] : c.pct > FLASH_HIGH ? ['Hot', '#ef4444'] : ['—', 'var(--muted-foreground)'];
@@ -1355,6 +1419,7 @@ document.getElementById('notice-dismiss').addEventListener('click', () => docume
 document.getElementById('ov-show-tvl').addEventListener('change', (e) => { state.ovShowTvl = e.target.checked; renderOverview(); });
 document.getElementById('ov-log-price').addEventListener('change', (e) => { state.ovLogPrice = e.target.checked; renderOverview(); });
 document.getElementById('toggle-log-price').addEventListener('change', (e) => { state.logPrice = e.target.checked; renderValuationTab(); });
+document.getElementById('coin-tabs').addEventListener('click', (e) => { const k = e.target.closest('[data-coin]')?.dataset.coin; if (k) { state.zoneCoin = k; renderCoinZones(); } });
 document.getElementById('toggle-zone-log').addEventListener('change', (e) => { state.zoneLogPrice = e.target.checked; renderZonesTab(); });
 document.getElementById('toggle-log-ps').addEventListener('change', (e) => { state.logPs = e.target.checked; renderValuationTab(); });
 document.querySelectorAll('.bt-scope-btn').forEach((b) => b.addEventListener('click', () => { state.btScope = b.dataset.btscope; renderBacktestTab(); }));

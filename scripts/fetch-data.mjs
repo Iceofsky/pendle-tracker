@@ -252,10 +252,11 @@ async function main() {
   // 5. PENDLE, ETH & BTC daily closes from one source and one clock (Binance, end of UTC day).
   //    Feeds the Buy/Sell Zones tab; starts mid-2023 so 200-day averages exist from Jan 2024. Non-fatal.
   const majors = { ...(prev?.majors || {}) };
-  const majorsStartMs = Date.UTC(2023, 5, 1);
-  for (const [key, symbol] of [['pendle', 'PENDLEUSDT'], ['eth', 'ETHUSDT'], ['btc', 'BTCUSDT']]) {
+  //    ETH, BTC, UNI and TAO go back to 2021 (or listing) so their own zones on that tab have several cycles.
+  const longStartMs = Date.UTC(2021, 0, 1);
+  for (const [key, symbol, startMs] of [['pendle', 'PENDLEUSDT', Date.UTC(2023, 5, 1)], ['eth', 'ETHUSDT', longStartMs], ['btc', 'BTCUSDT', longStartMs], ['uni', 'UNIUSDT', longStartMs], ['tao', 'TAOUSDT', longStartMs]]) {
     try {
-      const closes = await fetchDailyCloses(symbol, majorsStartMs);
+      const closes = await fetchDailyCloses(symbol, startMs);
       if (closes.length) majors[key] = closes;
     } catch (e) {
       console.warn(`Binance ${symbol} fetch failed, keeping previous:`, e.message);
