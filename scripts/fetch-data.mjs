@@ -7,7 +7,7 @@
  *  - DefiLlama TVL:           https://api.llama.fi/protocol/pendle
  *  - DefiLlama Daily Revenue: https://api.llama.fi/summary/fees/pendle?dataType=dailyRevenue
  *  - DefiLlama Daily Fees:    https://api.llama.fi/summary/fees/pendle?dataType=dailyFees
- *  - Binance Vision Klines:   https://data-api.binance.vision/api/v3/klines (global, no geo-block)
+ *  - Binance Vision Klines:   https://data-api.binance.vision/api/v3/klines (PENDLE, ETH, BTC; global, no geo-block)
  *  - CoinGecko 365d MCap:     https://api.coingecko.com/api/v3/coins/pendle/market_chart
  *  - Pendle v2 ETH Markets:   https://api-v2.pendle.finance/core/v1/1/markets?limit=100&is_active=true
  */
@@ -24,8 +24,8 @@ const ENDPOINTS = {
   rev: 'https://api.llama.fi/summary/fees/pendle?dataType=dailyRevenue',
   fees: 'https://api.llama.fi/summary/fees/pendle?dataType=dailyFees',
   cg: 'https://api.coingecko.com/api/v3/coins/pendle/market_chart?vs_currency=usd&days=365&interval=daily',
-  binanceKlines: (startMs) =>
-    `https://data-api.binance.vision/api/v3/klines?symbol=PENDLEUSDT&interval=1d&startTime=${startMs}&limit=1000`,
+  binanceKlines: (startMs, symbol = 'PENDLEUSDT') =>
+    `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=1d&startTime=${startMs}&limit=1000`,
   llamaCoins: (startUnix) =>
     `https://coins.llama.fi/chart/coingecko:pendle?start=${startUnix}&span=365&period=1d`,
   pendleMarketsEth: 'https://api-v2.pendle.finance/core/v1/1/markets?limit=100&is_active=true'
@@ -58,6 +58,20 @@ async function fetchJson(url, retries = 3, timeoutMs = 20000) {
     }
   }
   throw lastErr;
+}
+
+// Daily closes for a Binance symbol from startMs to today, paging 1000 candles at a time.
+async function fetchDailyCloses(symbol, startMs) {
+  let klines = [];
+  let from = startMs;
+  while (from < Date.now()) {
+    const page = await fetchJson(ENDPOINTS.binanceKlines(from, symbol));
+    if (!Array.isArray(page) || !page.length) break;
+    klines = klines.concat(page);
+    if (page.length < 1000) break;
+    from = page[page.length - 1][0] + 86400000;
+  }
+  return klines.map((k) => [toUtcDate(k[0], true), Number(k[4])]);
 }
 
 function loadPrevious() {
@@ -235,6 +249,19 @@ async function main() {
     marketsEth = list;
   }
 
+  // 5. PENDLE, ETH & BTC daily closes from one source and one clock (Binance, end of UTC day).
+  //    Feeds the Buy/Sell Zones tab; starts mid-2023 so 200-day averages exist from Jan 2024. Non-fatal.
+  const majors = { ...(prev?.majors || {}) };
+  const majorsStartMs = Date.UTC(2023, 5, 1);
+  for (const [key, symbol] of [['pendle', 'PENDLEUSDT'], ['eth', 'ETHUSDT'], ['btc', 'BTCUSDT']]) {
+    try {
+      const closes = await fetchDailyCloses(symbol, majorsStartMs);
+      if (closes.length) majors[key] = closes;
+    } catch (e) {
+      console.warn(`Binance ${symbol} fetch failed, keeping previous:`, e.message);
+    }
+  }
+
   const payload = {
     fetchedAt: new Date().toISOString(),
     cgExactStart,
@@ -242,7 +269,8 @@ async function main() {
     usedCgFallback,
     priorRevFees,
     dailyRaw,
-    marketsEth
+    marketsEth,
+    majors
   };
 
   fs.mkdirSync(path.dirname(OUT_PATH), { recursive: true });

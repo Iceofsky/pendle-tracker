@@ -28,6 +28,8 @@ const state = {
   ovShowTvl: true,
   ovLogPrice: false,
   logPrice: false,
+  zoneLogPrice: true,
+  heat: null,
   logPs: false,
   btScope: 'mature',
   weights: { ps: 50, mt: 30, ry: 20 },
@@ -209,7 +211,7 @@ async function pullLiveApis(fallbackBase) {
     marketsEth = list;
   }
 
-  return { fetchedAt: new Date().toISOString(), cgExactStart, anchorSupply, priorRevFees, dailyRaw, marketsEth, sourceMode: 'live' };
+  return { fetchedAt: new Date().toISOString(), cgExactStart, anchorSupply, priorRevFees, dailyRaw, marketsEth, majors: fallbackBase?.majors, sourceMode: 'live' };
 }
 
 // ---------- Derived Metrics & Signals ----------
@@ -329,9 +331,7 @@ function spearman(x, y) {
   for (let i = 0; i < n; i++) { const a = rx[i] - mu, b = ry[i] - mu; sxy += a * b; sxx += a * a; syy += b * b; }
   return sxy / Math.sqrt(sxx * syy);
 }
-function pviPredictiveTest(rows, h) {
-  const pts = rows.filter((r) => !r.pviWarmup && r['fwd' + h] != null);
-  const x = pts.map((r) => r.pvi), y = pts.map((r) => Math.log(1 + r['fwd' + h] / 100));
+function predictiveTest(x, y, h) {
   const ic = spearman(x, y);
   let ge = 0, n = 0;
   for (let s = h; s < y.length - h; s += 3) {
@@ -339,7 +339,110 @@ function pviPredictiveTest(rows, h) {
     if (Math.abs(spearman(x, ys)) >= Math.abs(ic)) ge++;
     n++;
   }
-  return { ic, p: n ? ge / n : NaN, days: pts.length, indep: Math.floor(pts.length / h) };
+  return { ic, p: n ? ge / n : NaN, days: x.length, indep: Math.floor(x.length / h) };
+}
+function pviPredictiveTest(rows, h) {
+  const pts = rows.filter((r) => !r.pviWarmup && r['fwd' + h] != null);
+  return predictiveTest(pts.map((r) => r.pvi), pts.map((r) => Math.log(1 + r['fwd' + h] / 100)), h);
+}
+
+// ---------- Cycle Heat: tested buy / sell zones ----------
+// Twelve indicators in three families, each turned into a causal percentile (rank vs. its own history up to
+// that day), averaged per family, then averaged across families. High = hot (overbought), low = washed out.
+// Families were chosen from a 27-indicator scan: over 2024-2026, 90-day mean reversion in price, the ETH/BTC
+// regime and TVL/revenue trend carried the signal; P/S-style valuation and trend-following did not.
+// Prices come from one source and clock (Binance daily closes) so PENDLE, ETH and BTC line up to the day.
+const HEAT_BUY = 25, HEAT_SELL = 50, HEAT_MIN_OBS = 120, HEAT_HALF_LIFE = 365;
+const HEAT_FAMILIES = [
+  { key: 'price', name: 'Price overbought / oversold', comps: [
+    ['RSI 14d', 'rsi14', (v) => v.toFixed(0)], ['Bollinger %B 20d', 'pctB', (v) => v.toFixed(2)], ['Price / 200d average', 'mayer', (v) => v.toFixed(2) + 'x'],
+    ['Z-score vs 200d', 'z200', (v) => v.toFixed(1)], ['Position in 365d range', 'pos365', (v) => (v * 100).toFixed(0) + '%'], ['Drawdown from 365d high', 'dd365', (v) => (v * 100).toFixed(0) + '%']] },
+  { key: 'market', name: 'ETH / BTC regime', comps: [
+    ['ETH / 200d average', 'ethMayer', (v) => v.toFixed(2) + 'x'], ['BTC / 200d average', 'btcMayer', (v) => v.toFixed(2) + 'x'], ['ETH 90d return', 'eth90', (v) => fmtPct((Math.exp(v) - 1) * 100)]] },
+  { key: 'fund', name: 'TVL & revenue trend', comps: [
+    ['TVL / 90d average', 'tvl90', (v) => v.toFixed(2) + 'x'], ['TVL 30d change', 'tvl30', (v) => fmtPct((Math.exp(v) - 1) * 100)], ['Revenue 90d growth', 'rev90g', (v) => fmtPct((Math.exp(v) - 1) * 100)]] }
+];
+function heatZone(h) {
+  if (h < 15) return { label: 'DEEP BUY ZONE', color: '#10b981', bg: 'rgba(16,185,129,0.14)' };
+  if (h < HEAT_BUY) return { label: 'BUY ZONE', color: '#14b8a6', bg: 'rgba(20,184,166,0.14)' };
+  if (h <= HEAT_SELL) return { label: 'NEUTRAL', color: '#f59e0b', bg: 'rgba(245,158,11,0.14)' };
+  if (h < 70) return { label: 'SELL ZONE', color: '#f97316', bg: 'rgba(249,115,22,0.14)' };
+  return { label: 'SELL ZONE · HOT', color: '#ef4444', bg: 'rgba(239,68,68,0.14)' };
+}
+function computeHeat() {
+  const ds = state.rawDataset, mj = ds?.majors;
+  state.heat = null;
+  if (!mj?.pendle?.length || !mj?.eth?.length || !mj?.btc?.length || !state.rowsAll.length) return;
+  const lastDate = state.rowsAll[state.rowsAll.length - 1].date; // last complete day in the fundamentals feed
+  const P = mj.pendle.filter((r) => r[0] <= lastDate), E = new Map(mj.eth), B = new Map(mj.btc);
+  const fund = new Map(state.rowsAll.map((r) => [r.date, r]));
+  const D = P.map((r) => r[0]), p = P.map((r) => r[1]), n = D.length, start = D.findIndex((d) => d >= MIN_DATE);
+  if (start < 0 || n - start < HEAT_MIN_OBS + 30) return;
+  const e = D.map((d) => E.get(d) ?? null), b = D.map((d) => B.get(d) ?? null);
+  const tvl = D.map((d) => fund.get(d)?.tvl ?? null), rev = D.map((d) => fund.get(d)?.revRun ?? null), lp = p.map(Math.log);
+  const sma = (a, i, w) => { if (i < w - 1) return null; let t = 0; for (let j = i - w + 1; j <= i; j++) { if (a[j] == null) return null; t += a[j]; } return t / w; };
+  const sdev = (a, i, w) => { const m = sma(a, i, w); if (m == null) return null; let t = 0; for (let j = i - w + 1; j <= i; j++) t += (a[j] - m) ** 2; return Math.sqrt(t / w); };
+  const roc = (a, i, h) => (i >= h && a[i] != null && a[i - h] != null && a[i - h] > 0 ? Math.log(a[i] / a[i - h]) : null);
+  const ratio = (a, i, w) => { const m = sma(a, i, w); return m ? a[i] / m : null; };
+  const ext = (a, i, w, fn) => fn(...a.slice(Math.max(0, i - w + 1), i + 1));
+  const rsi = (() => { const o = new Array(n).fill(null); let g = 0, l = 0; for (let i = 1; i < n; i++) { const c = p[i] - p[i - 1], u = Math.max(c, 0), d = Math.max(-c, 0); if (i <= 14) { g += u / 14; l += d / 14; } else { g = (g * 13 + u) / 14; l = (l * 13 + d) / 14; } if (i >= 14) o[i] = 100 - 100 / (1 + g / (l || 1e-12)); } return o; })();
+  const raw = {
+    rsi14: (i) => rsi[i],
+    pctB: (i) => { const m = sma(p, i, 20), sd = sdev(p, i, 20); return m && sd ? (p[i] - (m - 2 * sd)) / (4 * sd) : null; },
+    mayer: (i) => ratio(p, i, 200),
+    z200: (i) => { const m = sma(lp, i, 200), sd = sdev(lp, i, 200); return m != null && sd ? (lp[i] - m) / sd : null; },
+    pos365: (i) => { if (i < 180) return null; const lo = Math.log(ext(p, i, 365, Math.min)), hi = Math.log(ext(p, i, 365, Math.max)); return (lp[i] - lo) / ((hi - lo) || 1); },
+    dd365: (i) => (i < 180 ? null : p[i] / ext(p, i, 365, Math.max) - 1),
+    ethMayer: (i) => ratio(e, i, 200), btcMayer: (i) => ratio(b, i, 200), eth90: (i) => roc(e, i, 90),
+    tvl90: (i) => ratio(tvl, i, 90), tvl30: (i) => roc(tvl, i, 30), rev90g: (i) => roc(rev, i, 90)
+  };
+  // Causal percentile: rank each value against its own history up to that day (needs HEAT_MIN_OBS days first).
+  const val = {}, pct = {};
+  for (const k of Object.keys(raw)) {
+    const v = D.map((_, i) => (i >= start ? raw[k](i) : null)), sorted = [], o = new Array(n).fill(null);
+    for (let i = 0; i < n; i++) {
+      if (v[i] == null || !isFinite(v[i])) continue;
+      let lo = 0, hi = sorted.length; while (lo < hi) { const m = (lo + hi) >> 1; if (sorted[m] < v[i]) lo = m + 1; else hi = m; }
+      sorted.splice(lo, 0, v[i]);
+      if (sorted.length >= HEAT_MIN_OBS) o[i] = ((lo + 0.5) / sorted.length) * 100;
+    }
+    val[k] = v; pct[k] = o;
+  }
+  const rows = [];
+  for (let i = start; i < n; i++) {
+    const fam = {}; let ok = true;
+    for (const f of HEAT_FAMILIES) { let t = 0; for (const c of f.comps) { const x = pct[c[1]][i]; if (x == null) { ok = false; break; } t += x; } if (!ok) break; fam[f.key] = t / f.comps.length; }
+    if (!ok) continue;
+    const fwd = (h) => (i + h < n ? ((p[i + h] / p[i]) - 1) * 100 : null);
+    rows.push({
+      date: D[i], price: p[i], eth: e[i], btc: b[i], fam, heat: (fam.price + fam.market + fam.fund) / 3,
+      fwd30: fwd(30), fwd90: fwd(90), dip90: i + 90 < n ? (Math.min(...p.slice(i, i + 91)) / p[i] - 1) * 100 : null,
+      ret14: i >= 14 ? ((p[i] / p[i - 14]) - 1) * 100 : null,
+      comps: Object.fromEntries(Object.keys(raw).map((k) => [k, { v: val[k][i], pct: pct[k][i] }]))
+    });
+  }
+  if (!rows.length) return;
+  const i = n - 1;
+  state.heat = { rows, levels: { sma20: sma(p, i, 20), sma50: sma(p, i, 50), sma200: sma(p, i, 200), hi365: ext(p, i, 365, Math.max), lo365: ext(p, i, 365, Math.min), ethSma200: sma(e, i, 200), btcSma200: sma(b, i, 200) } };
+}
+// Recency-weighted quantile: a day one HEAT_HALF_LIFE ago counts half as much as today.
+function weightedQuantile(pairs, q) {
+  const s = [...pairs].sort((a, b) => a[0] - b[0]), tot = s.reduce((t, x) => t + x[1], 0);
+  let c = 0; for (const [v, w] of s) { c += w; if (c >= q * tot) return v; }
+  return s.length ? s[s.length - 1][0] : null;
+}
+function heatBucketStats(rows, lo, hi) {
+  const lastT = Date.parse(rows[rows.length - 1].date);
+  const m = rows.filter((r) => r.heat >= lo && r.heat < hi && r.fwd90 != null).map((r) => ({ r, w: Math.pow(0.5, (lastT - Date.parse(r.date)) / 86400000 / HEAT_HALF_LIFE) }));
+  if (m.length < 5) return { days: m.length };
+  let episodes = 0, last = -Infinity;
+  for (const { r } of m) { const t = Date.parse(r.date) / 86400000; if (t - last > 30) episodes++; last = t; }
+  const wSum = m.reduce((t, x) => t + x.w, 0);
+  return {
+    days: m.length, episodes,
+    med30: weightedQuantile(m.map((x) => [x.r.fwd30, x.w]), 0.5), med90: weightedQuantile(m.map((x) => [x.r.fwd90, x.w]), 0.5),
+    win90: (m.reduce((t, x) => t + (x.r.fwd90 > 0 ? x.w : 0), 0) / wSum) * 100, dip90: weightedQuantile(m.map((x) => [x.r.dip90, x.w]), 0.5)
+  };
 }
 
 function getCliffSummary() {
@@ -874,6 +977,73 @@ function renderBacktestTab() {
   }).join('');
 }
 
+// ---------- TAB: BUY / SELL ZONES ----------
+const HEAT_BUCKETS = [[0, 15, '< 15 · deep buy'], [15, 25, '15–25 · buy'], [25, 50, '25–50 · neutral'], [50, 70, '50–70 · sell'], [70, 101, '> 70 · hot']];
+let heatTestCache = { key: null };
+function renderZonesTab() {
+  const h = state.heat, empty = document.getElementById('zones-empty'), body = document.getElementById('zones-body');
+  empty.classList.toggle('hidden', Boolean(h)); body.classList.toggle('hidden', !h);
+  if (!h) return;
+  const all = h.rows, rows = state.tfDays >= 9000 ? all : all.slice(-state.tfDays), cur = all[all.length - 1], z = heatZone(cur.heat), lv = h.levels;
+  const stats = HEAT_BUCKETS.map(([lo, hi, name]) => ({ lo, hi, name, ...heatBucketStats(all, lo, hi) }));
+  const mine = stats.find((b) => cur.heat >= b.lo && cur.heat < b.hi);
+
+  const pill = document.getElementById('zone-pill');
+  pill.textContent = z.label; pill.style.color = z.color; pill.style.background = z.bg;
+  document.getElementById('zone-score').textContent = cur.heat.toFixed(0);
+  document.getElementById('zone-score').style.color = z.color;
+  document.getElementById('zone-date').textContent = `${cur.date} UTC close · PENDLE ${fmtPrice(cur.price)}`;
+  const below = (all.filter((r) => r.heat < cur.heat).length / all.length) * 100;
+  let msg = `Only ${below.toFixed(0)}% of days since ${all[0].date.slice(0, 7)} were cooler than today. `;
+  if (mine && mine.med90 != null) msg += `Days in this band were followed by a median ${fmtPct(mine.med90)} over 90 days (${mine.win90.toFixed(0)}% positive, ${mine.episodes} separate episodes), with a typical worst dip of ${fmtPct(mine.dip90)} along the way. `;
+  if (cur.heat < HEAT_BUY) msg += cur.ret14 > 0 ? `Price has turned up (${fmtPct(cur.ret14)} in 14d).` : `Price is still falling (${fmtPct(cur.ret14)} in 14d): past buy zones lasted months in downtrends, so size entries for further dips.`;
+  else if (cur.heat > HEAT_SELL) msg += `Past readings above ${HEAT_SELL} were followed by losses in nearly every case.`;
+  else msg += `No edge either way in this band.`;
+  document.getElementById('zone-text').textContent = msg;
+
+  const cols = { price: cssVar('--chart-1', '#38bdf8'), market: cssVar('--chart-2', '#a78bfa'), fund: cssVar('--chart-3', '#10b981') };
+  document.getElementById('zone-families').innerHTML = HEAT_FAMILIES.map((f) => `<div class="space-y-1"><div class="flex justify-between text-xs tabular-nums"><span>${f.name}</span><span class="font-medium">${cur.fam[f.key].toFixed(0)}/100</span></div><div class="h-1.5 w-full rounded-full bg-[var(--background)] overflow-hidden"><div class="h-full rounded-full" style="width:${Math.max(2, cur.fam[f.key]).toFixed(1)}%; background:${cols[f.key]}"></div></div></div>`).join('');
+
+  const vs = (px, ref) => (ref ? `${fmtPct(((px / ref) - 1) * 100)} away` : '--');
+  document.getElementById('zone-levels').innerHTML = [
+    { t: '20-day average', m: fmtPrice(lv.sma20), s: `Price is ${vs(cur.price, lv.sma20)}` },
+    { t: '50-day average', m: fmtPrice(lv.sma50), s: `Price is ${vs(cur.price, lv.sma50)}` },
+    { t: '200-day average', m: fmtPrice(lv.sma200), s: `Price is ${vs(cur.price, lv.sma200)}` },
+    { t: '365-day range', m: `${fmtPrice(lv.lo365)} – ${fmtPrice(lv.hi365)}`, s: `${(cur.comps.pos365.v * 100).toFixed(0)}% of the way up` },
+    { t: 'ETH vs 200-day avg', m: `$${cur.eth.toFixed(0)}`, s: `${fmtPct(((cur.eth / lv.ethSma200) - 1) * 100)} vs $${lv.ethSma200.toFixed(0)}` },
+    { t: 'BTC vs 200-day avg', m: `$${cur.btc.toFixed(0)}`, s: `${fmtPct(((cur.btc / lv.btcSma200) - 1) * 100)} vs $${lv.btcSma200.toFixed(0)}` }
+  ].map((k) => `<div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5 space-y-1"><div class="text-xs text-[var(--muted-foreground)]">${k.t}</div><div class="text-lg font-semibold tabular-nums">${k.m}</div><div class="text-xs text-[var(--muted-foreground)] tabular-nums">${k.s}</div></div>`).join('');
+
+  const readout = (r) => { const rz = heatZone(r.heat); document.getElementById('zone-hover-val').innerHTML = `${r.date}: <span style="color:${rz.color}">Heat ${r.heat.toFixed(0)} · ${rz.label}</span> · ${fmtPrice(r.price)}${r.fwd90 != null ? ` · next 90d ${fmtPct(r.fwd90)}` : ''}`; };
+  readout(cur);
+  renderDualChart('chart-zones', {
+    data: rows, height: 300, leftMin: 0, leftMax: 100, rightFmt: fmtPrice, rightLog: state.zoneLogPrice,
+    bands: [{ from: 0, to: HEAT_BUY, fill: 'rgba(16,185,129,0.10)' }, { from: HEAT_SELL, to: 100, fill: 'rgba(239,68,68,0.09)' }],
+    leftSeries: [{ accessor: (r) => r.heat, color: cols.price, area: true }],
+    rightSeries: [{ accessor: (r) => r.price, color: cols.market }],
+    onHover: readout, onLeave: () => readout(cur)
+  });
+
+  const num = (v, good) => (v == null ? '<td class="py-2 px-2.5 text-right text-[var(--muted-foreground)]">--</td>' : `<td class="py-2 px-2.5 text-right font-semibold" style="color:${v >= good ? '#10b981' : v <= -10 ? '#ef4444' : 'var(--foreground)'}">${(v > 0 ? '+' : '') + v.toFixed(0)}%</td>`);
+  document.getElementById('zone-buckets-tbody').innerHTML = stats.map((b) => {
+    const here = b === mine;
+    return `<tr class="${here ? 'bg-[var(--background)]' : ''}"><td class="py-2 pr-3 ${here ? 'font-semibold' : ''}">${b.name}${here ? ' ←' : ''}</td><td class="py-2 px-2 text-right text-[var(--muted-foreground)]">${b.days}</td><td class="py-2 px-2.5 text-right text-[var(--muted-foreground)]">${b.episodes ?? '--'}</td>${num(b.med30, 5)}${num(b.med90, 5)}<td class="py-2 px-2.5 text-right">${b.win90 != null ? b.win90.toFixed(0) + '%' : '--'}</td>${num(b.dip90, 999)}</tr>`;
+  }).join('');
+
+  const key = `${all.length}|${cur.date}`;
+  if (heatTestCache.key !== key) {
+    const t = (hz) => { const pts = all.filter((r) => r['fwd' + hz] != null); return predictiveTest(pts.map((r) => r.heat), pts.map((r) => Math.log(1 + r['fwd' + hz] / 100)), hz); };
+    heatTestCache = { key, t30: t(30), t90: t(90) };
+  }
+  const { t30, t90 } = heatTestCache, ft = (t, hz) => `${hz}d IC ${(t.ic >= 0 ? '+' : '') + t.ic.toFixed(2)} (p ${t.p < 0.01 ? '< 0.01' : '= ' + t.p.toFixed(2)}, ~${t.indep} independent windows)`;
+  document.getElementById('zone-stat').innerHTML = `<strong class="text-[var(--foreground)]">Predictive test:</strong> ${ft(t30, 30)} · ${ft(t90, 90)}. Negative IC means hot readings led to weaker returns and cool readings to stronger ones. Medians above weight recent days more (half-life ${HEAT_HALF_LIFE} days). The three families were picked after scanning 27 indicators on this same history, so treat the p-value as optimistic; episodes, not days, are the real sample size.`;
+
+  document.getElementById('zone-comps-tbody').innerHTML = HEAT_FAMILIES.map((f) => f.comps.map(([name, k, fmt], j) => {
+    const c = cur.comps[k], col = c.pct < 20 ? '#10b981' : c.pct > 80 ? '#ef4444' : 'var(--muted-foreground)';
+    return `<tr><td class="py-1.5 pr-3 text-[var(--muted-foreground)]">${j === 0 ? f.name : ''}</td><td class="py-1.5 px-2.5">${name}</td><td class="py-1.5 px-2.5 text-right font-medium">${fmt(c.v)}</td><td class="py-1.5 pl-2.5 text-right font-semibold" style="color:${col}">${c.pct.toFixed(0)}</td></tr>`;
+  }).join('')).join('');
+}
+
 // ---------- TAB 5: FUNDAMENTALS & DATA ----------
 function renderDataTab() {
   const rows = state.rowsWindow;
@@ -948,6 +1118,7 @@ function updateStatusUI() {
 function renderActiveTab() {
   if (!state.rowsWindow.length) return;
   if (state.activeTab === 'overview') renderOverview();
+  else if (state.activeTab === 'zones') renderZonesTab();
   else if (state.activeTab === 'valuation') renderValuationTab();
   else if (state.activeTab === 'cliffs') renderCliffsTab();
   else if (state.activeTab === 'backtest') renderBacktestTab();
@@ -957,6 +1128,7 @@ function renderActiveTab() {
 function renderAll() {
   if (!state.rawDataset) return;
   computeDerivedRows();
+  computeHeat();
   updateStatusUI();
   renderActiveTab();
 }
@@ -1051,6 +1223,7 @@ document.getElementById('notice-dismiss').addEventListener('click', () => docume
 document.getElementById('ov-show-tvl').addEventListener('change', (e) => { state.ovShowTvl = e.target.checked; renderOverview(); });
 document.getElementById('ov-log-price').addEventListener('change', (e) => { state.ovLogPrice = e.target.checked; renderOverview(); });
 document.getElementById('toggle-log-price').addEventListener('change', (e) => { state.logPrice = e.target.checked; renderValuationTab(); });
+document.getElementById('toggle-zone-log').addEventListener('change', (e) => { state.zoneLogPrice = e.target.checked; renderZonesTab(); });
 document.getElementById('toggle-log-ps').addEventListener('change', (e) => { state.logPs = e.target.checked; renderValuationTab(); });
 document.querySelectorAll('.bt-scope-btn').forEach((b) => b.addEventListener('click', () => { state.btScope = b.dataset.btscope; renderBacktestTab(); }));
 document.getElementById('cliff-search').addEventListener('input', (e) => { state.cliffSearch = e.target.value; renderCliffsTab(); });

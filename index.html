@@ -118,9 +118,10 @@
       <button id="notice-dismiss" class="text-xs underline shrink-0 cursor-pointer">Dismiss</button>
     </div>
 
-    <!-- Clean 5-Tab Bar -->
+    <!-- Tab Bar -->
     <nav class="flex items-center gap-1 border-b border-[var(--border)] overflow-x-auto no-scrollbar" role="tablist">
       <button data-tab="overview" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Overview</button>
+      <button data-tab="zones" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Buy / Sell Zones</button>
       <button data-tab="valuation" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Valuation (PVI)</button>
       <button data-tab="cliffs" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Maturity Cliffs</button>
       <button data-tab="backtest" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Backtest Proof</button>
@@ -174,6 +175,98 @@
       </div>
 
       <div id="ov-proof-strip" class="grid grid-cols-1 sm:grid-cols-3 gap-3"></div>
+    </section>
+
+    <!-- TAB: BUY / SELL ZONES (CYCLE HEAT) -->
+    <section id="panel-zones" class="tab-panel hidden space-y-4">
+      <div id="zones-empty" class="hidden rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 text-xs text-[var(--muted-foreground)]">ETH / BTC price history is not in the data feed yet. It is added by the next hourly data refresh.</div>
+      <div id="zones-body" class="space-y-4">
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div class="lg:col-span-5 rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 flex flex-col gap-3">
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <div class="text-xs font-medium text-[var(--muted-foreground)] uppercase tracking-wider">Cycle Heat</div>
+                <div class="text-xs text-[var(--muted-foreground)] mt-0.5">0 = washed out · 100 = overheated</div>
+              </div>
+              <span id="zone-pill" class="px-2.5 py-1 rounded-full text-xs font-semibold tabular-nums">--</span>
+            </div>
+            <div class="flex items-baseline gap-3">
+              <div id="zone-score" class="text-5xl font-bold tabular-nums">--</div>
+              <div id="zone-date" class="text-xs text-[var(--muted-foreground)] tabular-nums"></div>
+            </div>
+            <p id="zone-text" class="text-xs leading-relaxed text-[var(--muted-foreground)]"></p>
+            <div class="pt-3 border-t border-[var(--border)] space-y-2">
+              <div class="text-xs font-medium">What is driving it (percentile vs. own history)</div>
+              <div id="zone-families" class="space-y-2"></div>
+            </div>
+          </div>
+          <div id="zone-levels" class="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 content-start"></div>
+        </div>
+
+        <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-sm font-semibold">Cycle Heat vs. PENDLE Price</h2>
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)] mt-1">
+                <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-1)]"></span><strong class="text-[var(--chart-1)] font-medium">Heat 0–100 (Left)</strong></span>
+                <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-2)]"></span><strong class="text-[var(--chart-2)] font-medium">PENDLE Price $ (Right)</strong></span>
+                <span>Green band = buy zone (&lt; 25) · Red band = sell zone (&gt; 50)</span>
+              </div>
+            </div>
+            <label class="inline-flex items-center gap-1.5 cursor-pointer text-xs text-[var(--muted-foreground)]">
+              <input id="toggle-zone-log" type="checkbox" class="rounded" checked />
+              <span>Log Price</span>
+            </label>
+          </div>
+          <div id="zone-hover-val" class="text-xs font-mono tabular-nums text-[var(--muted-foreground)]"></div>
+          <div id="chart-zones" class="w-full overflow-hidden"></div>
+        </div>
+
+        <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
+          <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+            <div>
+              <h2 class="text-sm font-semibold">What Happened Next, by Heat Band</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">PENDLE price change after each reading, recent days weighted more. Eps. = separate episodes at least 30 days apart. Worst dip = typical lowest point within 90 days. ← marks today's band.</p>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
+                <thead>
+                  <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                    <th class="py-2 pr-3 font-medium">Band</th>
+                    <th class="py-2 px-2.5 font-medium text-right">Days</th>
+                    <th class="py-2 px-2.5 font-medium text-right">Eps.</th>
+                    <th class="py-2 px-2.5 font-medium text-right">30D Med</th>
+                    <th class="py-2 px-2.5 font-medium text-right">90D Med</th>
+                    <th class="py-2 px-2.5 font-medium text-right">90D Win</th>
+                    <th class="py-2 px-2.5 font-medium text-right">Worst Dip</th>
+                  </tr>
+                </thead>
+                <tbody id="zone-buckets-tbody" class="divide-y divide-[var(--border)]"></tbody>
+              </table>
+            </div>
+            <p id="zone-stat" class="text-xs text-[var(--muted-foreground)] leading-relaxed"></p>
+          </div>
+          <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+            <div>
+              <h2 class="text-sm font-semibold">The 12 Indicators Today</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">Percentile vs. each indicator's own history up to today. Below 20th = washed out, above 80th = hot.</p>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
+                <thead>
+                  <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                    <th class="py-2 pr-3 font-medium">Family</th>
+                    <th class="py-2 px-2.5 font-medium">Indicator</th>
+                    <th class="py-2 px-2.5 font-medium text-right">Value</th>
+                    <th class="py-2 pl-2.5 font-medium text-right">Percentile</th>
+                  </tr>
+                </thead>
+                <tbody id="zone-comps-tbody" class="divide-y divide-[var(--border)]"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- TAB 2: VALUATION (PVI) -->

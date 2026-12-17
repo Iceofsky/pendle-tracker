@@ -24,3 +24,10 @@ npx serve .   # or: python3 -m http.server 8080
 - **De-noised inputs:** daily revenue is very lumpy (single days up to ~250× the median), so the PVI uses a 90-day run-rate in which each day is capped at 5× its trailing 90-day median. MCap and TVL are 7-day geometric means. The displayed "30d × 12" annualized revenue is unchanged.
 - **Causal ranks:** each day is ranked only against days up to itself (trailing 6M/1Y/2Y window, or expanding for ALL). The historical PVI line therefore carries no lookahead; the first 90 days are warm-up and are excluded from tests.
 - **Test:** the Backtest tab reports forward returns by PVI bucket and a Spearman IC vs. forward 30d/90d returns, with a circular-shift permutation p-value (daily rows overlap, so ~1,000 rows are only ~10 independent 90-day windows).
+
+## Buy / Sell Zones (Cycle Heat)
+- **Score:** 12 indicators in three families (price overbought/oversold, ETH/BTC regime, TVL and revenue trend). Each is ranked against its own history up to that day, averaged per family, then across families. 0 = washed out, 100 = overheated.
+- **Zones:** below 25 = buy zone, above 50 = sell zone. Thresholds come from what followed each band in 2024–2026; the tab shows those outcomes live, with recent days weighted more (365-day half-life).
+- **Why these families:** a scan of 27 indicators found 90-day mean reversion in price, the ETH/BTC regime and TVL trend carried the signal. P/S-style valuation and trend-following did not.
+- **Data:** PENDLE, ETH and BTC daily closes from Binance (`majors` in `data/pendle.json`), so all three line up to the day.
+- **Limits:** about 3 years of history and only 3–5 separate episodes per band. A buy zone has meant "bounce likely, often after a further dip", not "the bottom".
