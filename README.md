@@ -32,3 +32,4 @@ npx serve .   # or: python3 -m http.server 8080
 - **Why these families:** a scan of 27 indicators found 90-day mean reversion in price, the ETH/BTC regime and TVL trend carried the signal. P/S-style valuation and trend-following did not.
 - **Data:** PENDLE, ETH and BTC daily closes from Binance (`majors` in `data/pendle.json`), so all three line up to the day.
 - **Limits:** about 3 years of history and only 3–5 separate episodes per zone. A buy zone has meant "bounce likely, often after a further dip", not "the bottom".
+- **Rule locked 2026-12-17:** the 12 indicators, the 20/80 flash levels and the 9 / 5 / 3 counts are frozen (`RULE_LOCKED` in `app.js`). Do not re-tune them. The tab's track record tags every buy signal after that date as a forward test; earlier ones come from the history the rule was designed on.

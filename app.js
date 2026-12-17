@@ -392,6 +392,17 @@ const ZONES = {
   neutral: { key: 'neutral', label: 'NEUTRAL', color: '#8b9ab5', bg: 'rgba(139,154,181,0.14)', rule: 'few flashing either way' },
   sell: { key: 'sell', label: 'SELL ZONE', color: '#ef4444', bg: 'rgba(239,68,68,0.14)', rule: `${ZONE_SELL_N}+ of 12 hot` }
 };
+// The rule above (12 indicators, 20/80 flash levels, 9 / 5 / 3 counts) was frozen on this date and must not be
+// re-tuned. Signals from this date on are a true forward test; earlier ones were used to design the rule.
+const RULE_LOCKED = '2026-12-17';
+// Round trips: buy the first day in the buy zone, hold, sell the first day in the sell zone.
+function zoneRoundTrips(rows) {
+  const trips = []; let pos = null;
+  const close = (i, open) => { const seg = rows.slice(pos, i + 1), a = rows[pos], b = rows[i]; trips.push({ buyDate: a.date, buyPrice: a.price, sellDate: b.date, sellPrice: b.price, ret: ((b.price / a.price) - 1) * 100, worst: ((Math.min(...seg.map((r) => r.price)) / a.price) - 1) * 100, days: i - pos, open, forward: a.date >= RULE_LOCKED }); };
+  rows.forEach((r, i) => { if (pos == null) { if (r.zone === 'buy') pos = i; } else if (r.zone === 'sell') { close(i, false); pos = null; } });
+  if (pos != null) close(rows.length - 1, true);
+  return trips;
+}
 const zoneOf = (nLow, nHigh) => (nHigh >= ZONE_SELL_N ? ZONES.sell : nLow >= ZONE_BUY_N ? ZONES.buy : nLow >= ZONE_WATCH_N ? ZONES.watch : ZONES.neutral);
 function computeHeat() {
   const ds = state.rawDataset, mj = ds?.majors;
@@ -403,7 +414,9 @@ function computeHeat() {
   const D = P.map((r) => r[0]), p = P.map((r) => r[1]), n = D.length, start = D.findIndex((d) => d >= MIN_DATE);
   if (start < 0 || n - start < HEAT_MIN_OBS + 30) return;
   const e = D.map((d) => E.get(d) ?? null), b = D.map((d) => B.get(d) ?? null);
-  const tvl = D.map((d) => fund.get(d)?.tvl ?? null), rev = D.map((d) => fund.get(d)?.revRun ?? null), lp = p.map(Math.log);
+  // Fundamentals occasionally miss a day; carry the last value forward so one gap cannot blank a 90-day average.
+  const carry = (key) => { let last = null; return D.map((d) => { const v = fund.get(d)?.[key]; if (v != null) last = v; return d >= MIN_DATE ? last : null; }); };
+  const tvl = carry('tvl'), rev = carry('revRun'), lp = p.map(Math.log);
   const sma = (a, i, w) => { if (i < w - 1) return null; let t = 0; for (let j = i - w + 1; j <= i; j++) { if (a[j] == null) return null; t += a[j]; } return t / w; };
   const sdev = (a, i, w) => { const m = sma(a, i, w); if (m == null) return null; let t = 0; for (let j = i - w + 1; j <= i; j++) t += (a[j] - m) ** 2; return Math.sqrt(t / w); };
   const roc = (a, i, h) => (i >= h && a[i] != null && a[i - h] != null && a[i - h] > 0 ? Math.log(a[i] / a[i - h]) : null);
@@ -1090,6 +1103,14 @@ function renderZonesTab() {
   }
   const { t90 } = heatTestCache;
   document.getElementById('zone-stat').innerHTML = `<strong class="text-[var(--foreground)]">How solid is this?</strong> Across the 12 indicators, cooler readings were followed by stronger 90-day returns (rank correlation ${t90.ic.toFixed(2)}, p ${t90.p < 0.01 ? '< 0.01' : '= ' + t90.p.toFixed(2)}). But the indicators and the light counts were chosen on this same ${all[0].date.slice(0, 4)}–${cur.date.slice(0, 4)} history, and each zone has only a handful of separate episodes, so treat the numbers as a guide, not a forecast. Recent days count more (half-life ${HEAT_HALF_LIFE} days).`;
+
+  const trips = zoneRoundTrips(all), fwdTrips = trips.filter((t) => t.forward);
+  const pc = (v) => `<span style="color:${v >= 0 ? '#10b981' : '#ef4444'}">${fmtPct(v)}</span>`;
+  const tripRow = (t) => `<tr><td class="py-1.5 pr-3">${t.forward ? '<span class="px-1.5 py-0.5 rounded text-[#10b981] bg-[rgba(16,185,129,0.14)] font-medium">Forward test</span>' : '<span class="px-1.5 py-0.5 rounded text-[var(--muted-foreground)] bg-[var(--background)]">Before lock</span>'}</td><td class="py-1.5 px-2.5 font-mono">${t.buyDate}</td><td class="py-1.5 px-2.5 text-right">${fmtPrice(t.buyPrice)}</td><td class="py-1.5 px-2.5 font-mono">${t.open ? '<span class="text-[#f59e0b]">still open</span>' : t.sellDate}</td><td class="py-1.5 px-2.5 text-right">${fmtPrice(t.sellPrice)}</td><td class="py-1.5 px-2.5 text-right font-semibold">${pc(t.ret)}</td><td class="py-1.5 px-2.5 text-right text-[var(--muted-foreground)]">${t.days}d</td><td class="py-1.5 pl-2.5 text-right">${pc(t.worst)}</td></tr>`;
+  document.getElementById('zone-trips-tbody').innerHTML = trips.map(tripRow).join('') || '<tr><td colspan="8" class="py-2 text-[var(--muted-foreground)]">No round trips yet.</td></tr>';
+  document.getElementById('zone-trips-note').innerHTML = `<strong class="text-[var(--foreground)]">Rule locked ${RULE_LOCKED}.</strong> ` +
+    (fwdTrips.length ? `${fwdTrips.length} buy signal${fwdTrips.length > 1 ? 's' : ''} since the lock: these are true predictions.` : `No new buy signal since the lock yet. The first one will appear here tagged “Forward test”.`) +
+    ` Rows tagged “Before lock” come from the history the rule was designed on, so they flatter it.`;
 
   document.getElementById('zone-comps-tbody').innerHTML = HEAT_FAMILIES.map((f) => f.comps.map(([name, k, fmt], j) => {
     const c = cur.comps[k], st = c.pct < FLASH_LOW ? ['Oversold', '#10b981'] : c.pct > FLASH_HIGH ? ['Hot', '#ef4444'] : ['—', 'var(--muted-foreground)'];

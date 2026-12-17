@@ -225,6 +225,32 @@
           <div id="chart-zones" class="w-full overflow-hidden"></div>
         </div>
 
+        <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+          <div>
+            <h2 class="text-sm font-semibold">Track Record: Buy in the Buy Zone, Sell at the Next Sell Zone</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Buy the first day the buy zone appears, hold, sell the first day the sell zone appears. Worst point = lowest price while holding.</p>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
+              <thead>
+                <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                  <th class="py-2 pr-3 font-medium">Test</th>
+                  <th class="py-2 px-2.5 font-medium">Bought</th>
+                  <th class="py-2 px-2.5 font-medium text-right">At</th>
+                  <th class="py-2 px-2.5 font-medium">Sold</th>
+                  <th class="py-2 px-2.5 font-medium text-right">At</th>
+                  <th class="py-2 px-2.5 font-medium text-right">Result</th>
+                  <th class="py-2 px-2.5 font-medium text-right">Held</th>
+                  <th class="py-2 pl-2.5 font-medium text-right">Worst Point</th>
+                </tr>
+              </thead>
+              <tbody id="zone-trips-tbody" class="divide-y divide-[var(--border)]"></tbody>
+            </table>
+          </div>
+          <p id="zone-trips-note" class="text-xs text-[var(--muted-foreground)] leading-relaxed"></p>
+          <p class="text-xs text-[var(--muted-foreground)] leading-relaxed"><strong class="text-[var(--foreground)]">Stricter re-test (run 2026-12-17):</strong> re-choosing the rule every month from past data only, over Jul 2025 – Dec 2026, the sell zone held up (2 episodes, both followed by losses, median −53% over 90 days) but the buy zone did not (1 episode, median −27%). On 8 older tokens the same rule gave 45 round trips, 56% winners, median +8%, with rare large losses. Trust the sell zone more than the buy zone.</p>
+        </div>
+
         <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
           <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
             <div>
