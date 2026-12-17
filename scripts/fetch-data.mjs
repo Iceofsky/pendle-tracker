@@ -8,8 +8,16 @@
  *  - DefiLlama Daily Revenue: https://api.llama.fi/summary/fees/pendle?dataType=dailyRevenue
  *  - DefiLlama Daily Fees:    https://api.llama.fi/summary/fees/pendle?dataType=dailyFees
  *  - Binance Vision Klines:   https://data-api.binance.vision/api/v3/klines (global, no geo-block)
- *  - CoinGecko 365d MCap:     https://api.coingecko.com/api/v3/coins/pendle/market_chart
+ *  - CoinGecko 365d Supply:   https://api.coingecko.com/api/v3/coins/pendle/market_chart (market cap / price)
  *  - Pendle v2 ETH Markets:   https://api-v2.pendle.finance/core/v1/1/markets?limit=100&is_active=true
+ *
+ * Clock convention: every field of row D is as of the END of UTC day D.
+ *  - Price:      Binance daily close of candle D (the only price source).
+ *  - Supply:     CoinGecko market cap / CoinGecko price of the 00:00 UTC snapshot stamped D+1.
+ *  - Market cap: supply x Binance close.
+ *  - TVL:        DefiLlama 00:00 UTC snapshot stamped D+1.
+ *  - Revenue/fees: accrued during day D (DefiLlama stamps them with the day's start).
+ * The same logic is mirrored in pullLiveApis() in app.js; keep the two in step.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -32,6 +40,8 @@ const ENDPOINTS = {
 };
 
 const toUtcDate = (ts, isMs = false) => new Date(isMs ? ts : ts * 1000).toISOString().slice(0, 10);
+// The UTC day a point-in-time snapshot closes: 00:00 on D+1 belongs to D, an intraday (live) point to its own day.
+const toCloseDate = (ms) => toUtcDate(ms - 1, true);
 
 async function fetchJson(url, retries = 3, timeoutMs = 20000) {
   let lastErr;
@@ -105,31 +115,31 @@ async function main() {
     }
   }
 
-  // 2. CoinGecko 365d exact price & market cap (graceful fallback if shared runner gets 429)
-  const cgPriceMap = {};
-  const mcapMap = {};
+  // 2. CoinGecko 365d circulating supply (graceful fallback if shared runner gets 429).
+  //    CoinGecko daily points are 00:00 UTC snapshots, a different clock from the Binance close, so they are
+  //    never used as the price: only supply = market cap / price of the same snapshot is kept.
+  const supplyMap = {};
   let usedCgFallback = false;
 
   try {
     const cg = await fetchJson(ENDPOINTS.cg, 2, 15000);
-    for (const [ts, val] of cg.prices || []) {
-      const d = toUtcDate(ts, true);
-      cgPriceMap[d] = Number(val);
-      priceMap[d] = Number(val);
-    }
+    const cgPriceAt = new Map((cg.prices || []).map(([ts, val]) => [ts, Number(val)]));
     for (const [ts, val] of cg.market_caps || []) {
-      mcapMap[toUtcDate(ts, true)] = Number(val);
+      const d = toCloseDate(ts);
+      const px = cgPriceAt.get(ts);
+      if (val > 0 && px > 0 && supplyMap[d] === undefined) supplyMap[d] = Number(val) / px;
     }
   } catch (err) {
     usedCgFallback = true;
     console.warn('CoinGecko rate-limited or failed, using DefiLlama/Binance supply anchor:', err.message);
-    // Preserve previous exact CoinGecko market caps where still valid
+    // Preserve previous exact CoinGecko supply where still valid
     if (prev?.dailyRaw) {
       for (const row of prev.dailyRaw) {
-        if (row[6] === 0 && row[2] > 0) mcapMap[row[0]] = row[2];
+        if (row[6] === 0 && row[2] > 0 && row[1] > 0) supplyMap[row[0]] = row[2] / row[1];
       }
     }
     if (!Object.keys(priceMap).length) {
+      // Last resort when Binance is down too: DefiLlama prices (not close-aligned)
       const lc = await fetchJson(ENDPOINTS.llamaCoins(Math.floor(Date.now() / 1000) - 365 * 86400));
       for (const pt of lc?.coins?.['coingecko:pendle']?.prices || []) {
         priceMap[toUtcDate(pt.timestamp, false)] = Number(pt.price);
@@ -138,32 +148,30 @@ async function main() {
   }
 
   // Anchor circulating supply from earliest exact CoinGecko day (or DefiLlama protocol mcap / latest price)
-  const cgExactDates = Object.keys(mcapMap)
-    .filter((d) => mcapMap[d] > 0 && (cgPriceMap[d] > 0 || priceMap[d] > 0))
-    .sort();
+  const cgExactDates = Object.keys(supplyMap).sort();
   const cgExactStart = cgExactDates[0] || prev?.cgExactStart || null;
 
-  let anchorSupply = prev?.anchorSupply || null;
-  if (cgExactStart && mcapMap[cgExactStart] > 0 && (cgPriceMap[cgExactStart] || priceMap[cgExactStart]) > 0) {
-    anchorSupply = mcapMap[cgExactStart] / (cgPriceMap[cgExactStart] || priceMap[cgExactStart]);
-  }
+  let anchorSupply = cgExactDates.length ? supplyMap[cgExactDates[0]] : prev?.anchorSupply || null;
   const latestPriceDates = Object.keys(priceMap).sort();
   const latestPrice = latestPriceDates.length ? priceMap[latestPriceDates[latestPriceDates.length - 1]] : 0;
   let latestSupply = anchorSupply;
-  if (cgExactDates.length) {
-    const lastCg = cgExactDates[cgExactDates.length - 1];
-    latestSupply = mcapMap[lastCg] / (cgPriceMap[lastCg] || priceMap[lastCg]);
-  } else if (tvlRaw.mcap > 0 && latestPrice > 0) {
+  if (!cgExactDates.length && tvlRaw.mcap > 0 && latestPrice > 0) {
     latestSupply = tvlRaw.mcap / latestPrice;
     if (!anchorSupply) anchorSupply = latestSupply;
   }
   if (!anchorSupply) throw new Error('Unable to derive circulating supply from live APIs');
 
   // 3. DefiLlama TVL, Daily Revenue, Daily Fees
+  //    TVL points are 00:00 UTC snapshots: row D takes the one stamped D+1 (end of day D). If that point is
+  //    missing, the day's own 00:00 snapshot is used instead.
   const tvlMap = {};
+  const tvlStartMap = {};
   for (const pt of tvlRaw.tvl || []) {
-    tvlMap[toUtcDate(pt.date, false)] = Number(pt.totalLiquidityUSD);
+    const d = toCloseDate(pt.date * 1000);
+    if (tvlMap[d] === undefined) tvlMap[d] = Number(pt.totalLiquidityUSD);
+    tvlStartMap[toUtcDate(pt.date, false)] = Number(pt.totalLiquidityUSD);
   }
+  for (const d of Object.keys(tvlStartMap)) tvlMap[d] ??= tvlStartMap[d];
   const revMap = {};
   for (const [ts, val] of revRaw.totalDataChart || []) {
     revMap[toUtcDate(ts, false)] = Number(val);
@@ -198,10 +206,11 @@ async function main() {
 
   const dailyRaw = allDates.map((d) => {
     const p = priceMap[d];
-    const hasExact = mcapMap[d] > 0;
-    // Pre-CG dates use earliest CG supply anchor; post-CG fallback days use latest supply
-    const sup = cgExactStart && d < cgExactStart ? anchorSupply : (latestSupply || anchorSupply);
-    const mc = hasExact ? mcapMap[d] : p * sup;
+    const hasExact = supplyMap[d] > 0;
+    // Pre-CG dates use earliest CG supply anchor; later days without a CG point carry the last known supply
+    if (hasExact) latestSupply = supplyMap[d];
+    const sup = hasExact ? supplyMap[d] : cgExactStart && d < cgExactStart ? anchorSupply : latestSupply;
+    const mc = p * sup;
     return [
       d,
       Number(p.toFixed(4)),

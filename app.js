@@ -138,38 +138,48 @@ async function pullLiveApis(fallbackBase) {
     for (const k of klines) priceMap[toUtcDate(k[0], true)] = Number(k[4]);
   }
 
-  const cgPriceMap = {}, mcapMap = {};
+  // Clock convention (mirrors scripts/fetch-data.mjs): every field of row D is as of the END of UTC day D.
+  // Price is always the Binance close. CoinGecko and DefiLlama TVL points are 00:00 UTC snapshots, so the one
+  // stamped D+1 belongs to row D; CoinGecko only supplies circulating supply (market cap / its own price).
+  const toCloseDate = (ms) => toUtcDate(ms - 1, true);
+  const supplyMap = {};
   try {
     const cg = await fetchWithRetry(ENDPOINTS.cg, 1, 12000);
-    for (const [ts, v] of (cg.prices || [])) { const d = toUtcDate(ts, true); cgPriceMap[d] = Number(v); priceMap[d] = Number(v); }
-    for (const [ts, v] of (cg.market_caps || [])) mcapMap[toUtcDate(ts, true)] = Number(v);
+    const cgPriceAt = new Map((cg.prices || []).map(([ts, v]) => [ts, Number(v)]));
+    for (const [ts, v] of (cg.market_caps || [])) {
+      const d = toCloseDate(ts), px = cgPriceAt.get(ts);
+      if (v > 0 && px > 0 && supplyMap[d] === undefined) supplyMap[d] = Number(v) / px;
+    }
   } catch (_) {
     if (fallbackBase?.dailyRaw) {
-      for (const row of fallbackBase.dailyRaw) if (row[6] === 0 && row[2] > 0) mcapMap[row[0]] = row[2];
+      for (const row of fallbackBase.dailyRaw) if (row[6] === 0 && row[2] > 0 && row[1] > 0) supplyMap[row[0]] = row[2] / row[1];
     }
     if (!Object.keys(priceMap).length) {
+      // Last resort when Binance is down too: DefiLlama prices (not close-aligned)
       const lc = await fetchWithRetry(ENDPOINTS.llamaCoins(Math.floor(Date.now() / 1000) - 365 * 86400));
       for (const pt of (lc?.coins?.['coingecko:pendle']?.prices || [])) priceMap[toUtcDate(pt.timestamp, false)] = Number(pt.price);
     }
   }
 
-  const cgDates = Object.keys(mcapMap).filter((d) => mcapMap[d] > 0 && (cgPriceMap[d] > 0 || priceMap[d] > 0)).sort();
+  const cgDates = Object.keys(supplyMap).sort();
   const cgExactStart = cgDates[0] || fallbackBase?.cgExactStart || null;
-  let anchorSupply = fallbackBase?.anchorSupply || null;
-  if (cgExactStart) anchorSupply = mcapMap[cgExactStart] / (cgPriceMap[cgExactStart] || priceMap[cgExactStart]);
+  let anchorSupply = cgDates.length ? supplyMap[cgDates[0]] : fallbackBase?.anchorSupply || null;
   const latestDates = Object.keys(priceMap).sort();
   const latestPrice = latestDates.length ? priceMap[latestDates[latestDates.length - 1]] : 0;
   let latestSupply = anchorSupply;
-  if (cgDates.length) {
-    const lastCg = cgDates[cgDates.length - 1];
-    latestSupply = mcapMap[lastCg] / (cgPriceMap[lastCg] || priceMap[lastCg]);
-  } else if (tvlRaw.mcap > 0 && latestPrice > 0) {
+  if (!cgDates.length && tvlRaw.mcap > 0 && latestPrice > 0) {
     latestSupply = tvlRaw.mcap / latestPrice;
     if (!anchorSupply) anchorSupply = latestSupply;
   }
+  if (!anchorSupply) throw new Error('Unable to derive circulating supply from live APIs');
 
-  const tvlMap = {}, revMap = {}, feesMap = {};
-  for (const pt of (tvlRaw.tvl || [])) tvlMap[toUtcDate(pt.date, false)] = Number(pt.totalLiquidityUSD);
+  const tvlMap = {}, tvlStartMap = {}, revMap = {}, feesMap = {};
+  for (const pt of (tvlRaw.tvl || [])) {
+    const d = toCloseDate(pt.date * 1000);
+    if (tvlMap[d] === undefined) tvlMap[d] = Number(pt.totalLiquidityUSD);
+    tvlStartMap[toUtcDate(pt.date, false)] = Number(pt.totalLiquidityUSD);
+  }
+  for (const d of Object.keys(tvlStartMap)) tvlMap[d] ??= tvlStartMap[d];
   for (const [ts, v] of (revRaw.totalDataChart || [])) revMap[toUtcDate(ts, false)] = Number(v);
   for (const [ts, v] of (feesRaw.totalDataChart || [])) feesMap[toUtcDate(ts, false)] = Number(v);
 
@@ -183,9 +193,10 @@ async function pullLiveApis(fallbackBase) {
   const firstDate = allDates[0];
   const priorRevFees = revDatesAll.filter((d) => d < firstDate).slice(-35).map((d) => [d, Math.round(revMap[d] || 0), Math.round(feesMap[d] || 0)]);
   const dailyRaw = allDates.map((d) => {
-    const p = priceMap[d], hasExact = mcapMap[d] > 0;
-    const sup = cgExactStart && d < cgExactStart ? anchorSupply : (latestSupply || anchorSupply);
-    return [d, Number(p.toFixed(4)), Math.round(hasExact ? mcapMap[d] : p * sup), Math.round(tvlMap[d]), Math.round(revMap[d]), Math.round(feesMap[d]), hasExact ? 0 : 1];
+    const p = priceMap[d], hasExact = supplyMap[d] > 0;
+    if (hasExact) latestSupply = supplyMap[d];
+    const sup = hasExact ? supplyMap[d] : cgExactStart && d < cgExactStart ? anchorSupply : latestSupply;
+    return [d, Number(p.toFixed(4)), Math.round(p * sup), Math.round(tvlMap[d]), Math.round(revMap[d]), Math.round(feesMap[d]), hasExact ? 0 : 1];
   });
 
   let marketsEth = fallbackBase?.marketsEth || [];

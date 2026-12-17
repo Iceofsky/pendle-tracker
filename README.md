@@ -6,8 +6,18 @@ Live, zero-auth web dashboard tracking Pendle's full 2023–present valuation cy
 - **DefiLlama TVL:** `https://api.llama.fi/protocol/pendle`
 - **DefiLlama Daily Revenue & Fees:** `https://api.llama.fi/summary/fees/pendle?dataType=dailyRevenue|dailyFees`
 - **Binance Vision (2023+ Daily Price):** `https://data-api.binance.vision/api/v3/klines?symbol=PENDLEUSDT&interval=1d`
-- **CoinGecko (Trailing 365d Exact MCap):** `https://api.coingecko.com/api/v3/coins/pendle/market_chart?vs_currency=usd&days=365&interval=daily`
+- **CoinGecko (Trailing 365d Circulating Supply):** `https://api.coingecko.com/api/v3/coins/pendle/market_chart?vs_currency=usd&days=365&interval=daily`
 - **Pendle v2 Markets (Active ETH Mainnet Maturity Cliffs):** `https://api-v2.pendle.finance/core/v1/1/markets?limit=100&is_active=true`
+
+## Clock Convention
+Every field of a daily row for date D is as of the **end of UTC day D**:
+- **Price:** Binance daily close of candle D, for every date. No other source is used as the price.
+- **Circulating supply:** CoinGecko market cap ÷ CoinGecko price, taken from the 00:00 UTC snapshot stamped D+1. Before the trailing 365-day window the earliest supply is held flat; a later day with no CoinGecko point carries the last known supply (flagged as estimated).
+- **Market cap:** supply × Binance close.
+- **TVL:** the DefiLlama 00:00 UTC snapshot stamped D+1. If that point is missing, the day's own 00:00 snapshot is used.
+- **Revenue & fees:** accrued during day D (DefiLlama stamps them with the start of the day).
+
+`scripts/fetch-data.mjs` (hourly feed) and `pullLiveApis` in `app.js` (in-browser Refresh) implement the same rules and must be changed together.
 
 ## Auto-Updating Architecture
 - A GitHub Actions cron workflow (`.github/workflows/update-data.yml`) runs every hour to pull fresh live data into `data/pendle.json`, so visitors get instant loads with zero upstream rate-limit errors.
