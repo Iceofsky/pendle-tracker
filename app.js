@@ -572,6 +572,22 @@ function renderCoinZones() {
 // Entry: a buy zone in the last 60 days, then a close above the prior 20-day high, while BTC is above its 200-day average.
 // Exit ladder once a sell zone has flashed: 1/3 on the flash, 1/3 on the first close below the 20-day average,
 // 1/3 when the price closes 15% below its highest close since the flash.
+function pendleAction(h) {
+  if (!h) return null;
+  const all = h.rows, lv = h.levels, n = all.length, i = n - 1, p = all.map((r) => r.price), cur = all[i];
+  let ep = null, last = -99; for (let k = 0; k < n; k++) if (all[k].zone === 'buy') { if (k - last > 20) ep = k; last = k; }
+  const armed = ep != null && i - ep <= 60, hi20 = Math.max(...p.slice(i - 20, i)), btcOk = cur.btc > lv.btcSma200, brk = cur.price > hi20;
+  let sell = null; for (let k = n - 1; k >= 0 && k >= n - 365; k--) { if (all[k].zone === 'buy') break; if (all[k].zone === 'sell') sell = k; }
+  const need = [];
+  if (!brk) need.push(`a close above ${fmtPrice(hi20)} (${fmtPct(((hi20 / cur.price) - 1) * 100)})`);
+  if (!btcOk) need.push(`BTC back above its 200-day average (${fmtAxisPrice(lv.btcSma200)}, now ${fmtPct(((cur.btc / lv.btcSma200) - 1) * 100)})`);
+  let v;
+  if (sell != null) v = { label: 'SELL · EXIT LADDER ON', color: '#ef4444', bg: 'rgba(239,68,68,0.14)', text: `The sell zone flashed on ${all[sell].date}. Follow the exit ladder: sell in thirds.` };
+  else if (armed && brk && btcOk) v = { label: 'ENTER · ALL 3 ENTRY STEPS MET', color: '#10b981', bg: 'rgba(16,185,129,0.14)', text: 'Buy zone, 20-day breakout and BTC above its 200-day average are all in place.' };
+  else if (armed) v = { label: 'WAIT · BUY ZONE, NOT CONFIRMED', color: '#f59e0b', bg: 'rgba(245,158,11,0.14)', text: `PENDLE is in a buy zone, which means cheap, not that it has bottomed. Buying the first buy-zone day lost money on most coins tested. Enter after ${need.join(' and ')}.` };
+  else v = { label: 'HOLD · NO SETUP', color: '#8b9ab5', bg: 'rgba(139,154,181,0.14)', text: 'No buy-zone setup and no sell zone. Nothing to do.' };
+  return { ...v, ep, armed, hi20, brk, btcOk, sell };
+}
 function renderGuide(all, lv) {
   const n = all.length, i = n - 1, p = all.map((r) => r.price), cur = all[i];
   let ep = null, last = -99; for (let k = 0; k < n; k++) if (all[k].zone === 'buy') { if (k - last > 20) ep = k; last = k; }
@@ -665,6 +681,8 @@ function renderOverview() {
     msg = `PENDLE is mid-cycle with no extreme washout or overheated top signal. Inspect Valuation (PVI) or Maturity Cliffs for more detail.`;
   }
 
+  const act = pendleAction(state.heat);
+  if (act) { pill = act.label; col = act.color; bg = act.bg; msg = `${act.text} (Same verdict as the checklist on the Buy / Sell Zones tab.)`; }
   const pEl = document.getElementById('ov-verdict-pill');
   pEl.textContent = pill; pEl.style.color = col; pEl.style.background = bg;
   document.getElementById('ov-date-tag').textContent = `Updated ${latest.date} UTC`;
@@ -1181,18 +1199,17 @@ function renderZonesTab() {
   const mine = stats.find((b) => b.z.key === cur.zone);
 
   const pill = document.getElementById('zone-pill');
-  pill.textContent = z.label; pill.style.color = z.color; pill.style.background = z.bg;
+  const act = pendleAction(h);
+  pill.textContent = act ? act.label : z.label; pill.style.color = act ? act.color : z.color; pill.style.background = act ? act.bg : z.bg;
   const hot = cur.zone === 'sell', count = hot ? cur.nHigh : cur.nLow;
   document.getElementById('zone-score').textContent = `${count} / 12`;
   document.getElementById('zone-score').style.color = z.color;
   document.getElementById('zone-score-label').textContent = hot ? 'indicators flashing hot' : 'indicators flashing oversold';
   document.getElementById('zone-date').textContent = `${cur.date} UTC close · PENDLE ${fmtPrice(cur.price)} · ${cur.nHigh} hot · average heat ${cur.heat.toFixed(0)}/100` + (h.staleDays > 1 ? ` · ⚠ ETH/BTC feed is ${h.staleDays} days behind, click Refresh` : '');
-  let msg = '';
-  if (mine && mine.med90 != null) msg += `Past days in this zone were followed by a median ${fmtPct(mine.med90)} over 90 days (${mine.win90.toFixed(0)}% positive, ${mine.episodes} separate episodes), with a typical worst dip of ${fmtPct(mine.dip90)} on the way. `;
-  if (cur.zone === 'buy') msg += cur.ret14 > 0 ? `Price has turned up (${fmtPct(cur.ret14)} in 14 days).` : `Price is still falling (${fmtPct(cur.ret14)} in 14 days). Past buy zones lasted months in downtrends, so expect further dips.`;
-  else if (cur.zone === 'watch') msg += `Not a buy zone yet: it needs ${ZONE_BUY_N} of 12 flashing oversold. This stage was historically too early.`;
-  else if (cur.zone === 'sell') msg += `Three or more hot indicators were followed by a loss in every past case.`;
-  else msg += `No edge either way.`;
+  let msg = act ? act.text + ' ' : '';
+  if (cur.zone === 'buy') msg += cur.ret14 > 0 ? `Price has turned up (${fmtPct(cur.ret14)} in 14 days).` : `Price is still falling (${fmtPct(cur.ret14)} in 14 days).`;
+  else if (cur.zone === 'watch') msg += `Not a buy zone yet: it needs ${ZONE_BUY_N} of 12 flashing oversold.`;
+  else if (cur.zone === 'sell') msg += 'Three or more hot indicators were followed by a loss in every past PENDLE case.';
   document.getElementById('zone-text').textContent = msg;
 
   // Signal lights: one per indicator, grouped by family. Green = oversold, red = hot, grey = neither.
