@@ -362,13 +362,17 @@ const HEAT_FAMILIES = [
   { key: 'fund', name: 'TVL & revenue trend', comps: [
     ['TVL / 90d average', 'tvl90', (v) => v.toFixed(2) + 'x'], ['TVL 30d change', 'tvl30', (v) => fmtPct((Math.exp(v) - 1) * 100)], ['Revenue 90d growth', 'rev90g', (v) => fmtPct((Math.exp(v) - 1) * 100)]] }
 ];
-function heatZone(h) {
-  if (h < 15) return { label: 'DEEP BUY ZONE', color: '#10b981', bg: 'rgba(16,185,129,0.14)' };
-  if (h < HEAT_BUY) return { label: 'BUY ZONE', color: '#14b8a6', bg: 'rgba(20,184,166,0.14)' };
-  if (h <= HEAT_SELL) return { label: 'NEUTRAL', color: '#f59e0b', bg: 'rgba(245,158,11,0.14)' };
-  if (h < 70) return { label: 'SELL ZONE', color: '#f97316', bg: 'rgba(249,115,22,0.14)' };
-  return { label: 'SELL ZONE · HOT', color: '#ef4444', bg: 'rgba(239,68,68,0.14)' };
-}
+// Zones need several indicators flashing at once, not just a low average. An indicator "flashes" when it is in
+// the bottom (oversold) or top (hot) 20% of its own history. Counts were set from 2024-2026 outcomes:
+// 3+ hot was followed by a loss every time; 9+ oversold by gains about three times in four; 5-8 oversold was too early.
+const FLASH_LOW = 20, FLASH_HIGH = 80, ZONE_BUY_N = 9, ZONE_WATCH_N = 5, ZONE_SELL_N = 3;
+const ZONES = {
+  buy: { key: 'buy', label: 'BUY ZONE', color: '#10b981', bg: 'rgba(16,185,129,0.14)', rule: `${ZONE_BUY_N}+ of 12 oversold` },
+  watch: { key: 'watch', label: 'WATCH · WASHING OUT', color: '#f59e0b', bg: 'rgba(245,158,11,0.14)', rule: `${ZONE_WATCH_N}–${ZONE_BUY_N - 1} of 12 oversold` },
+  neutral: { key: 'neutral', label: 'NEUTRAL', color: '#8b9ab5', bg: 'rgba(139,154,181,0.14)', rule: 'few flashing either way' },
+  sell: { key: 'sell', label: 'SELL ZONE', color: '#ef4444', bg: 'rgba(239,68,68,0.14)', rule: `${ZONE_SELL_N}+ of 12 hot` }
+};
+const zoneOf = (nLow, nHigh) => (nHigh >= ZONE_SELL_N ? ZONES.sell : nLow >= ZONE_BUY_N ? ZONES.buy : nLow >= ZONE_WATCH_N ? ZONES.watch : ZONES.neutral);
 function computeHeat() {
   const ds = state.rawDataset, mj = ds?.majors;
   state.heat = null;
@@ -414,7 +418,9 @@ function computeHeat() {
     for (const f of HEAT_FAMILIES) { let t = 0; for (const c of f.comps) { const x = pct[c[1]][i]; if (x == null) { ok = false; break; } t += x; } if (!ok) break; fam[f.key] = t / f.comps.length; }
     if (!ok) continue;
     const fwd = (h) => (i + h < n ? ((p[i + h] / p[i]) - 1) * 100 : null);
+    const ks = Object.keys(raw), nLow = ks.filter((k) => pct[k][i] < FLASH_LOW).length, nHigh = ks.filter((k) => pct[k][i] > FLASH_HIGH).length;
     rows.push({
+      nLow, nHigh, zone: zoneOf(nLow, nHigh).key,
       date: D[i], price: p[i], eth: e[i], btc: b[i], fam, heat: (fam.price + fam.market + fam.fund) / 3,
       fwd30: fwd(30), fwd90: fwd(90), dip90: i + 90 < n ? (Math.min(...p.slice(i, i + 91)) / p[i] - 1) * 100 : null,
       ret14: i >= 14 ? ((p[i] / p[i - 14]) - 1) * 100 : null,
@@ -431,9 +437,9 @@ function weightedQuantile(pairs, q) {
   let c = 0; for (const [v, w] of s) { c += w; if (c >= q * tot) return v; }
   return s.length ? s[s.length - 1][0] : null;
 }
-function heatBucketStats(rows, lo, hi) {
+function zoneStats(rows, pred) {
   const lastT = Date.parse(rows[rows.length - 1].date);
-  const m = rows.filter((r) => r.heat >= lo && r.heat < hi && r.fwd90 != null).map((r) => ({ r, w: Math.pow(0.5, (lastT - Date.parse(r.date)) / 86400000 / HEAT_HALF_LIFE) }));
+  const m = rows.filter((r) => pred(r) && r.fwd90 != null).map((r) => ({ r, w: Math.pow(0.5, (lastT - Date.parse(r.date)) / 86400000 / HEAT_HALF_LIFE) }));
   if (m.length < 5) return { days: m.length };
   let episodes = 0, last = -Infinity;
   for (const { r } of m) { const t = Date.parse(r.date) / 86400000; if (t - last > 30) episodes++; last = t; }
@@ -686,7 +692,10 @@ function renderDualChart(containerId, opts) {
 
   const borderCol = cssVar('--border', '#232d42'), mutedCol = cssVar('--muted-foreground', '#8b9ab5');
   let svg = `<svg viewBox="0 0 ${W} ${H}" class="chart-svg" style="height:${H}px">`;
-  if (opts.bands) for (const b of opts.bands) svg += `<rect x="${pad.left}" y="${yLeft(b.to).toFixed(1)}" width="${cw}" height="${Math.max(0, yLeft(b.from) - yLeft(b.to)).toFixed(1)}" fill="${b.fill}" />`;
+  if (opts.bands) for (const b of opts.bands) {
+    svg += `<rect x="${pad.left}" y="${yLeft(b.to).toFixed(1)}" width="${cw}" height="${Math.max(0, yLeft(b.from) - yLeft(b.to)).toFixed(1)}" fill="${b.fill}" />`;
+    if (b.label) svg += `<text x="${pad.left + 8}" y="${(b.labelAt === 'bottom' ? yLeft(b.from) - 7 : yLeft(b.to) + 15).toFixed(1)}" font-size="11" font-weight="600" fill="${b.labelColor || mutedCol}" opacity="0.9">${b.label}</text>`;
+  }
   const leftAxisCol = opts.rightSeries?.length ? opts.leftSeries[0].color : mutedCol;
   const rightAxisCol = opts.rightSeries?.length ? opts.rightSeries[0].color : mutedCol;
   for (let i = 0; i <= 4; i++) {
@@ -723,15 +732,30 @@ function renderDualChart(containerId, opts) {
       }
     }
   }
+  // A series with colorFn is drawn as one path per run of equal colour (each joined to the next point),
+  // so the line itself can show a per-day state such as the zone.
+  const linePath = (s, y, defW) => {
+    const pt = (i) => `${xPos(i).toFixed(1)},${y(s.accessor(data[i])).toFixed(1)}`, w = s.width || defW;
+    if (!s.colorFn) return `<path d="M ${data.map((_, i) => pt(i)).join(' L ')}" fill="none" stroke="${s.color}" stroke-width="${w}" />`;
+    let out = '';
+    for (let i = 0; i < n - 1;) {
+      const col = s.colorFn(data[i]) || s.color; let j = i + 1;
+      while (j < n - 1 && (s.colorFn(data[j]) || s.color) === col) j++;
+      const seg = []; for (let k = i; k <= j; k++) seg.push(pt(k));
+      out += `<path d="M ${seg.join(' L ')}" fill="none" stroke="${col}" stroke-width="${w}" stroke-linejoin="round" stroke-linecap="round" />`;
+      i = j;
+    }
+    return out;
+  };
   for (const s of opts.leftSeries) {
     const pts = data.map((r, i) => `${xPos(i).toFixed(1)},${yLeft(s.accessor(r)).toFixed(1)}`);
     if (s.area) svg += `<path d="M ${xPos(0).toFixed(1)},${(pad.top + ch).toFixed(1)} L ${pts.join(' L ')} L ${xPos(n - 1).toFixed(1)},${(pad.top + ch).toFixed(1)} Z" fill="${s.color}" opacity="0.13" />`;
-    svg += `<path d="M ${pts.join(' L ')}" fill="none" stroke="${s.color}" stroke-width="${s.width || 2}" />`;
+    svg += linePath(s, yLeft, 2);
   }
   if (opts.rightSeries) {
     for (const s of opts.rightSeries) {
       if (s.type === 'bars') continue;
-      svg += `<path d="M ${data.map((r, i) => `${xPos(i).toFixed(1)},${yRight(s.accessor(r)).toFixed(1)}`).join(' L ')}" fill="none" stroke="${s.color}" stroke-width="${s.width || 1.9}" />`;
+      svg += linePath(s, yRight, 1.9);
     }
   }
   svg += `
@@ -818,13 +842,17 @@ function renderValuationTab() {
     `;
   };
   setPviReadout(curr);
+  const mutedLine = cssVar('--muted-foreground', '#8b9ab5');
+  const lo365 = Math.min(...rows.map((r) => r.price)), hi365 = Math.max(...rows.map((r) => r.price));
+  document.getElementById('pvi-plain').innerHTML = `<strong class="text-[var(--foreground)]">Today: PVI ${curr.pvi.toFixed(0)} (${reg.label.toLowerCase()}), price ${fmtPrice(curr.price)}.</strong> ` +
+    `The price sits ${(((curr.price - lo365) / ((hi365 - lo365) || 1)) * 100).toFixed(0)}% of the way up this window's range. ` +
+    `PVI is not the price level: it compares the price with revenue and TVL. It can be low while the price is high (the business grew faster than the price) and high while the price is low (revenue and TVL fell faster). For timing, use the Buy / Sell Zones tab.`;
 
   renderDualChart('chart-pvi-price', {
     data: rows, height: 280, leftMin: 0, leftMax: 100, rightFmt: fmtPrice, rightLog: state.logPrice,
-    bands: [{ from: 0, to: 25, fill: 'rgba(16,185,129,0.09)' }, { from: 75, to: 100, fill: 'rgba(239,68,68,0.09)' }],
-    refLine: { value: 50, label: '50' },
-    leftSeries: [{ accessor: (r) => r.pvi, color: c1, area: true }],
-    rightSeries: [{ accessor: (r) => r.price, color: c2 }],
+    bands: [{ from: 0, to: 25, fill: 'rgba(16,185,129,0.09)', label: 'PVI below 25 · cheap vs revenue & TVL', labelColor: '#10b981', labelAt: 'bottom' }, { from: 75, to: 100, fill: 'rgba(239,68,68,0.09)', label: 'PVI above 75 · expensive vs revenue & TVL', labelColor: '#ef4444' }],
+    leftSeries: [{ accessor: (r) => r.pvi, color: c1, area: true, width: 1.4 }],
+    rightSeries: [{ accessor: (r) => r.price, color: mutedLine, width: 2.4, colorFn: (r) => (r.pvi < 25 ? '#10b981' : r.pvi > 75 ? '#ef4444' : null) }],
     onHover: setPviReadout, onLeave: () => setPviReadout(curr)
   });
 
@@ -978,31 +1006,36 @@ function renderBacktestTab() {
 }
 
 // ---------- TAB: BUY / SELL ZONES ----------
-const HEAT_BUCKETS = [[0, 15, '< 15 · deep buy'], [15, 25, '15–25 · buy'], [25, 50, '25–50 · neutral'], [50, 70, '50–70 · sell'], [70, 101, '> 70 · hot']];
 let heatTestCache = { key: null };
 function renderZonesTab() {
   const h = state.heat, empty = document.getElementById('zones-empty'), body = document.getElementById('zones-body');
   empty.classList.toggle('hidden', Boolean(h)); body.classList.toggle('hidden', !h);
   if (!h) return;
-  const all = h.rows, rows = state.tfDays >= 9000 ? all : all.slice(-state.tfDays), cur = all[all.length - 1], z = heatZone(cur.heat), lv = h.levels;
-  const stats = HEAT_BUCKETS.map(([lo, hi, name]) => ({ lo, hi, name, ...heatBucketStats(all, lo, hi) }));
-  const mine = stats.find((b) => cur.heat >= b.lo && cur.heat < b.hi);
+  const all = h.rows, rows = state.tfDays >= 9000 ? all : all.slice(-state.tfDays), cur = all[all.length - 1], z = ZONES[cur.zone], lv = h.levels;
+  const stats = ['buy', 'watch', 'neutral', 'sell'].map((k) => ({ z: ZONES[k], ...zoneStats(all, (r) => r.zone === k) }));
+  const mine = stats.find((b) => b.z.key === cur.zone);
 
   const pill = document.getElementById('zone-pill');
   pill.textContent = z.label; pill.style.color = z.color; pill.style.background = z.bg;
-  document.getElementById('zone-score').textContent = cur.heat.toFixed(0);
+  const hot = cur.zone === 'sell', count = hot ? cur.nHigh : cur.nLow;
+  document.getElementById('zone-score').textContent = `${count} / 12`;
   document.getElementById('zone-score').style.color = z.color;
-  document.getElementById('zone-date').textContent = `${cur.date} UTC close · PENDLE ${fmtPrice(cur.price)}`;
-  const below = (all.filter((r) => r.heat < cur.heat).length / all.length) * 100;
-  let msg = `Only ${below.toFixed(0)}% of days since ${all[0].date.slice(0, 7)} were cooler than today. `;
-  if (mine && mine.med90 != null) msg += `Days in this band were followed by a median ${fmtPct(mine.med90)} over 90 days (${mine.win90.toFixed(0)}% positive, ${mine.episodes} separate episodes), with a typical worst dip of ${fmtPct(mine.dip90)} along the way. `;
-  if (cur.heat < HEAT_BUY) msg += cur.ret14 > 0 ? `Price has turned up (${fmtPct(cur.ret14)} in 14d).` : `Price is still falling (${fmtPct(cur.ret14)} in 14d): past buy zones lasted months in downtrends, so size entries for further dips.`;
-  else if (cur.heat > HEAT_SELL) msg += `Past readings above ${HEAT_SELL} were followed by losses in nearly every case.`;
-  else msg += `No edge either way in this band.`;
+  document.getElementById('zone-score-label').textContent = hot ? 'indicators flashing hot' : 'indicators flashing oversold';
+  document.getElementById('zone-date').textContent = `${cur.date} UTC close · PENDLE ${fmtPrice(cur.price)} · ${cur.nHigh} hot · average heat ${cur.heat.toFixed(0)}/100`;
+  let msg = '';
+  if (mine && mine.med90 != null) msg += `Past days in this zone were followed by a median ${fmtPct(mine.med90)} over 90 days (${mine.win90.toFixed(0)}% positive, ${mine.episodes} separate episodes), with a typical worst dip of ${fmtPct(mine.dip90)} on the way. `;
+  if (cur.zone === 'buy') msg += cur.ret14 > 0 ? `Price has turned up (${fmtPct(cur.ret14)} in 14 days).` : `Price is still falling (${fmtPct(cur.ret14)} in 14 days). Past buy zones lasted months in downtrends, so expect further dips.`;
+  else if (cur.zone === 'watch') msg += `Not a buy zone yet: it needs ${ZONE_BUY_N} of 12 flashing oversold. This stage was historically too early.`;
+  else if (cur.zone === 'sell') msg += `Three or more hot indicators were followed by a loss in every past case.`;
+  else msg += `No edge either way.`;
   document.getElementById('zone-text').textContent = msg;
 
-  const cols = { price: cssVar('--chart-1', '#38bdf8'), market: cssVar('--chart-2', '#a78bfa'), fund: cssVar('--chart-3', '#10b981') };
-  document.getElementById('zone-families').innerHTML = HEAT_FAMILIES.map((f) => `<div class="space-y-1"><div class="flex justify-between text-xs tabular-nums"><span>${f.name}</span><span class="font-medium">${cur.fam[f.key].toFixed(0)}/100</span></div><div class="h-1.5 w-full rounded-full bg-[var(--background)] overflow-hidden"><div class="h-full rounded-full" style="width:${Math.max(2, cur.fam[f.key]).toFixed(1)}%; background:${cols[f.key]}"></div></div></div>`).join('');
+  // Signal lights: one per indicator, grouped by family. Green = oversold, red = hot, grey = neither.
+  const light = (c) => (c.pct < FLASH_LOW ? '#10b981' : c.pct > FLASH_HIGH ? '#ef4444' : 'var(--border)');
+  document.getElementById('zone-families').innerHTML = HEAT_FAMILIES.map((f) => {
+    const on = f.comps.filter((c) => cur.comps[c[1]].pct < FLASH_LOW).length, onHot = f.comps.filter((c) => cur.comps[c[1]].pct > FLASH_HIGH).length;
+    return `<div class="flex items-center justify-between gap-3 text-xs"><span>${f.name}</span><span class="flex items-center gap-1.5">${f.comps.map((c) => `<span title="${c[0]}: ${cur.comps[c[1]].pct.toFixed(0)}th percentile" class="inline-block w-3 h-3 rounded-full" style="background:${light(cur.comps[c[1]])}"></span>`).join('')}<span class="tabular-nums text-[var(--muted-foreground)] w-24 text-right whitespace-nowrap">${onHot > on ? `${onHot}/${f.comps.length} hot` : `${on}/${f.comps.length} oversold`}</span></span></div>`;
+  }).join('');
 
   const vs = (px, ref) => (ref ? `${fmtPct(((px / ref) - 1) * 100)} away` : '--');
   document.getElementById('zone-levels').innerHTML = [
@@ -1014,20 +1047,20 @@ function renderZonesTab() {
     { t: 'BTC vs 200-day avg', m: `$${cur.btc.toFixed(0)}`, s: `${fmtPct(((cur.btc / lv.btcSma200) - 1) * 100)} vs $${lv.btcSma200.toFixed(0)}` }
   ].map((k) => `<div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5 space-y-1"><div class="text-xs text-[var(--muted-foreground)]">${k.t}</div><div class="text-lg font-semibold tabular-nums">${k.m}</div><div class="text-xs text-[var(--muted-foreground)] tabular-nums">${k.s}</div></div>`).join('');
 
-  const readout = (r) => { const rz = heatZone(r.heat); document.getElementById('zone-hover-val').innerHTML = `${r.date}: <span style="color:${rz.color}">Heat ${r.heat.toFixed(0)} · ${rz.label}</span> · ${fmtPrice(r.price)}${r.fwd90 != null ? ` · next 90d ${fmtPct(r.fwd90)}` : ''}`; };
+  // One line to read: the price, coloured by the zone it was in that day. Bars underneath count oversold lights.
+  const readout = (r) => { const rz = ZONES[r.zone]; document.getElementById('zone-hover-val').innerHTML = `${r.date}: ${fmtPrice(r.price)} · <span style="color:${rz.color}">${rz.label}</span> · ${r.nLow} oversold, ${r.nHigh} hot${r.fwd90 != null ? ` · next 90 days ${fmtPct(r.fwd90)}` : ''}`; };
   readout(cur);
   renderDualChart('chart-zones', {
-    data: rows, height: 300, leftMin: 0, leftMax: 100, rightFmt: fmtPrice, rightLog: state.zoneLogPrice,
-    bands: [{ from: 0, to: HEAT_BUY, fill: 'rgba(16,185,129,0.10)' }, { from: HEAT_SELL, to: 100, fill: 'rgba(239,68,68,0.09)' }],
-    leftSeries: [{ accessor: (r) => r.heat, color: cols.price, area: true }],
-    rightSeries: [{ accessor: (r) => r.price, color: cols.market }],
+    data: rows, height: 320, leftFmt: fmtPrice, leftLog: state.zoneLogPrice, rightMin: 0, rightMax: 36, rightFmt: (v) => (v <= 12 ? v.toFixed(0) : ''),
+    leftSeries: [{ accessor: (r) => r.price, color: ZONES.neutral.color, width: 2.6, colorFn: (r) => ZONES[r.zone].color }],
+    rightSeries: [{ accessor: (r) => r.nLow, color: '#10b981', type: 'bars' }],
     onHover: readout, onLeave: () => readout(cur)
   });
 
-  const num = (v, good) => (v == null ? '<td class="py-2 px-2.5 text-right text-[var(--muted-foreground)]">--</td>' : `<td class="py-2 px-2.5 text-right font-semibold" style="color:${v >= good ? '#10b981' : v <= -10 ? '#ef4444' : 'var(--foreground)'}">${(v > 0 ? '+' : '') + v.toFixed(0)}%</td>`);
+  const num = (v, good) => (v == null ? '<td class="py-2 px-1.5 text-right text-[var(--muted-foreground)]">--</td>' : `<td class="py-2 px-1.5 text-right font-semibold" style="color:${v >= good ? '#10b981' : v <= -10 ? '#ef4444' : 'var(--foreground)'}">${(v > 0 ? '+' : '') + v.toFixed(0)}%</td>`);
   document.getElementById('zone-buckets-tbody').innerHTML = stats.map((b) => {
     const here = b === mine;
-    return `<tr class="${here ? 'bg-[var(--background)]' : ''}"><td class="py-2 pr-3 ${here ? 'font-semibold' : ''}">${b.name}${here ? ' ←' : ''}</td><td class="py-2 px-2 text-right text-[var(--muted-foreground)]">${b.days}</td><td class="py-2 px-2.5 text-right text-[var(--muted-foreground)]">${b.episodes ?? '--'}</td>${num(b.med30, 5)}${num(b.med90, 5)}<td class="py-2 px-2.5 text-right">${b.win90 != null ? b.win90.toFixed(0) + '%' : '--'}</td>${num(b.dip90, 999)}</tr>`;
+    return `<tr class="${here ? 'bg-[var(--background)]' : ''}"><td class="py-2 pr-3"><span class="inline-block w-2.5 h-2.5 rounded-full mr-1.5" style="background:${b.z.color}"></span><span class="${here ? 'font-semibold' : ''}">${b.z.label.split(' · ')[0]}${here ? ' ←' : ''}</span><div class="text-[var(--muted-foreground)] pl-4">${b.z.rule}</div></td><td class="py-2 px-1.5 text-right text-[var(--muted-foreground)]">${b.days}</td><td class="py-2 px-1.5 text-right text-[var(--muted-foreground)]">${b.episodes ?? '--'}</td>${num(b.med30, 5)}${num(b.med90, 5)}<td class="py-2 px-1.5 text-right">${b.win90 != null ? b.win90.toFixed(0) + '%' : '--'}</td>${num(b.dip90, 999)}</tr>`;
   }).join('');
 
   const key = `${all.length}|${cur.date}`;
@@ -1035,12 +1068,12 @@ function renderZonesTab() {
     const t = (hz) => { const pts = all.filter((r) => r['fwd' + hz] != null); return predictiveTest(pts.map((r) => r.heat), pts.map((r) => Math.log(1 + r['fwd' + hz] / 100)), hz); };
     heatTestCache = { key, t30: t(30), t90: t(90) };
   }
-  const { t30, t90 } = heatTestCache, ft = (t, hz) => `${hz}d IC ${(t.ic >= 0 ? '+' : '') + t.ic.toFixed(2)} (p ${t.p < 0.01 ? '< 0.01' : '= ' + t.p.toFixed(2)}, ~${t.indep} independent windows)`;
-  document.getElementById('zone-stat').innerHTML = `<strong class="text-[var(--foreground)]">Predictive test:</strong> ${ft(t30, 30)} · ${ft(t90, 90)}. Negative IC means hot readings led to weaker returns and cool readings to stronger ones. Medians above weight recent days more (half-life ${HEAT_HALF_LIFE} days). The three families were picked after scanning 27 indicators on this same history, so treat the p-value as optimistic; episodes, not days, are the real sample size.`;
+  const { t90 } = heatTestCache;
+  document.getElementById('zone-stat').innerHTML = `<strong class="text-[var(--foreground)]">How solid is this?</strong> Across the 12 indicators, cooler readings were followed by stronger 90-day returns (rank correlation ${t90.ic.toFixed(2)}, p ${t90.p < 0.01 ? '< 0.01' : '= ' + t90.p.toFixed(2)}). But the indicators and the light counts were chosen on this same ${all[0].date.slice(0, 4)}–${cur.date.slice(0, 4)} history, and each zone has only a handful of separate episodes, so treat the numbers as a guide, not a forecast. Recent days count more (half-life ${HEAT_HALF_LIFE} days).`;
 
   document.getElementById('zone-comps-tbody').innerHTML = HEAT_FAMILIES.map((f) => f.comps.map(([name, k, fmt], j) => {
-    const c = cur.comps[k], col = c.pct < 20 ? '#10b981' : c.pct > 80 ? '#ef4444' : 'var(--muted-foreground)';
-    return `<tr><td class="py-1.5 pr-3 text-[var(--muted-foreground)]">${j === 0 ? f.name : ''}</td><td class="py-1.5 px-2.5">${name}</td><td class="py-1.5 px-2.5 text-right font-medium">${fmt(c.v)}</td><td class="py-1.5 pl-2.5 text-right font-semibold" style="color:${col}">${c.pct.toFixed(0)}</td></tr>`;
+    const c = cur.comps[k], st = c.pct < FLASH_LOW ? ['Oversold', '#10b981'] : c.pct > FLASH_HIGH ? ['Hot', '#ef4444'] : ['—', 'var(--muted-foreground)'];
+    return `<tr><td class="py-1.5 pr-3 text-[var(--muted-foreground)]">${j === 0 ? f.name : ''}</td><td class="py-1.5 px-2.5"><span class="inline-block w-2.5 h-2.5 rounded-full mr-1.5" style="background:${light(c)}"></span>${name}</td><td class="py-1.5 px-2.5 text-right font-medium">${fmt(c.v)}</td><td class="py-1.5 pl-2.5 text-right font-semibold" style="color:${st[1]}">${c.pct.toFixed(0)}</td></tr>`;
   }).join('')).join('');
 }
 

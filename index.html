@@ -185,18 +185,19 @@
           <div class="lg:col-span-5 rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 flex flex-col gap-3">
             <div class="flex items-center justify-between gap-2">
               <div>
-                <div class="text-xs font-medium text-[var(--muted-foreground)] uppercase tracking-wider">Cycle Heat</div>
-                <div class="text-xs text-[var(--muted-foreground)] mt-0.5">0 = washed out · 100 = overheated</div>
+                <div class="text-xs font-medium text-[var(--muted-foreground)] uppercase tracking-wider">Where are we?</div>
+                <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Buy zone = 9+ of 12 oversold · Sell zone = 3+ of 12 hot</div>
               </div>
               <span id="zone-pill" class="px-2.5 py-1 rounded-full text-xs font-semibold tabular-nums">--</span>
             </div>
             <div class="flex items-baseline gap-3">
               <div id="zone-score" class="text-5xl font-bold tabular-nums">--</div>
-              <div id="zone-date" class="text-xs text-[var(--muted-foreground)] tabular-nums"></div>
+              <div id="zone-score-label" class="text-sm font-medium"></div>
             </div>
+            <div id="zone-date" class="text-xs text-[var(--muted-foreground)] tabular-nums"></div>
             <p id="zone-text" class="text-xs leading-relaxed text-[var(--muted-foreground)]"></p>
             <div class="pt-3 border-t border-[var(--border)] space-y-2">
-              <div class="text-xs font-medium">What is driving it (percentile vs. own history)</div>
+              <div class="text-xs font-medium">Signal lights <span class="font-normal text-[var(--muted-foreground)]">· <span style="color:#10b981">●</span> oversold · <span style="color:#ef4444">●</span> hot · bottom / top 20% of own history</span></div>
               <div id="zone-families" class="space-y-2"></div>
             </div>
           </div>
@@ -206,11 +207,13 @@
         <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 class="text-sm font-semibold">Cycle Heat vs. PENDLE Price</h2>
+              <h2 class="text-sm font-semibold">PENDLE Price, Coloured by Zone</h2>
               <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)] mt-1">
-                <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-1)]"></span><strong class="text-[var(--chart-1)] font-medium">Heat 0–100 (Left)</strong></span>
-                <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-2)]"></span><strong class="text-[var(--chart-2)] font-medium">PENDLE Price $ (Right)</strong></span>
-                <span>Green band = buy zone (&lt; 25) · Red band = sell zone (&gt; 50)</span>
+                <span class="inline-flex items-center gap-1.5"><span class="w-3 h-1 rounded bg-[#10b981]"></span>Buy zone</span>
+                <span class="inline-flex items-center gap-1.5"><span class="w-3 h-1 rounded bg-[#f59e0b]"></span>Watch (too early)</span>
+                <span class="inline-flex items-center gap-1.5"><span class="w-3 h-1 rounded bg-[#8b9ab5]"></span>Neutral</span>
+                <span class="inline-flex items-center gap-1.5"><span class="w-3 h-1 rounded bg-[#ef4444]"></span>Sell zone</span>
+                <span>· Green bars at the bottom = how many of 12 indicators are oversold (right axis)</span>
               </div>
             </div>
             <label class="inline-flex items-center gap-1.5 cursor-pointer text-xs text-[var(--muted-foreground)]">
@@ -225,20 +228,20 @@
         <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
           <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
             <div>
-              <h2 class="text-sm font-semibold">What Happened Next, by Heat Band</h2>
-              <p class="text-xs text-[var(--muted-foreground)]">PENDLE price change after each reading, recent days weighted more. Eps. = separate episodes at least 30 days apart. Worst dip = typical lowest point within 90 days. ← marks today's band.</p>
+              <h2 class="text-sm font-semibold">What Happened Next, by Zone</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">PENDLE price change after each reading, recent days weighted more. Eps. = separate episodes at least 30 days apart. Worst dip = typical lowest point within 90 days. ← marks today's zone.</p>
             </div>
             <div class="overflow-x-auto">
               <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
                 <thead>
                   <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
-                    <th class="py-2 pr-3 font-medium">Band</th>
-                    <th class="py-2 px-2.5 font-medium text-right">Days</th>
-                    <th class="py-2 px-2.5 font-medium text-right">Eps.</th>
-                    <th class="py-2 px-2.5 font-medium text-right">30D Med</th>
-                    <th class="py-2 px-2.5 font-medium text-right">90D Med</th>
-                    <th class="py-2 px-2.5 font-medium text-right">90D Win</th>
-                    <th class="py-2 px-2.5 font-medium text-right">Worst Dip</th>
+                    <th class="py-2 pr-3 font-medium">Zone</th>
+                    <th class="py-2 px-1.5 font-medium text-right">Days</th>
+                    <th class="py-2 px-1.5 font-medium text-right">Eps.</th>
+                    <th class="py-2 px-1.5 font-medium text-right">30D Med</th>
+                    <th class="py-2 px-1.5 font-medium text-right">90D Med</th>
+                    <th class="py-2 px-1.5 font-medium text-right">90D Win</th>
+                    <th class="py-2 px-1.5 font-medium text-right">Worst Dip</th>
                   </tr>
                 </thead>
                 <tbody id="zone-buckets-tbody" class="divide-y divide-[var(--border)]"></tbody>
@@ -249,7 +252,7 @@
           <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
             <div>
               <h2 class="text-sm font-semibold">The 12 Indicators Today</h2>
-              <p class="text-xs text-[var(--muted-foreground)]">Percentile vs. each indicator's own history up to today. Below 20th = washed out, above 80th = hot.</p>
+              <p class="text-xs text-[var(--muted-foreground)]">Percentile = rank vs. each indicator's own history up to today. Below 20 flashes oversold, above 80 flashes hot.</p>
             </div>
             <div class="overflow-x-auto">
               <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
@@ -305,7 +308,7 @@
             <h2 class="text-sm font-semibold">PVI Score vs. PENDLE Price</h2>
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)] mt-1">
               <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-1)]"></span><strong class="text-[var(--chart-1)] font-medium">PVI Score 0–100 (Left Axis)</strong></span>
-              <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--chart-2)]"></span><strong class="text-[var(--chart-2)] font-medium">PENDLE Price $ (Right Axis)</strong></span>
+              <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[#8b9ab5]"></span><strong class="font-medium">PENDLE Price $ (Right Axis)</strong> — drawn <span style="color:#10b981">green</span> while PVI is below 25, <span style="color:#ef4444">red</span> while above 75</span>
             </div>
           </div>
           <label class="inline-flex items-center gap-1.5 cursor-pointer text-xs text-[var(--muted-foreground)]">
@@ -313,6 +316,7 @@
             <span>Log Price</span>
           </label>
         </div>
+        <p id="pvi-plain" class="text-xs leading-relaxed text-[var(--muted-foreground)]"></p>
         <div id="pvi-readout" class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 rounded-lg bg-[var(--background)] border border-[var(--border)] px-3 py-2 text-xs tabular-nums"></div>
         <div id="chart-pvi-price" class="w-full overflow-hidden"></div>
       </div>
