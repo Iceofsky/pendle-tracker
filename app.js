@@ -568,6 +568,29 @@ function renderCoinZones() {
   const share = (zk) => Math.round((all.filter((r) => r.zone === zk).length / all.length) * 100);
   document.getElementById('coin-note').innerHTML = `Since ${all[0].date}: sell zone was on at <strong style="color:${ZONES.sell.color}">${side('top')} local tops</strong>, buy zone at <strong style="color:${ZONES.buy.color}">${side('bottom')} local bottoms</strong>. For scale: the sell zone is on ${share('sell')}% of days and the buy zone ${share('buy')}%, so a zone that is on often catches more turns by default. Uses ${h.K} indicators: ${h.names.join(', ')}. No TVL or revenue here, so this is a price-and-market read only.${coin.key === 'tao' ? ' TAO has a short history and was not part of the 8-token test above.' : ''}`;
 }
+// Entry / exit checklist from the 2026-12-17 cross-coin research (docs/entry-exit-guide.md).
+// Entry: a buy zone in the last 60 days, then a close above the prior 20-day high, while BTC is above its 200-day average.
+// Exit ladder once a sell zone has flashed: 1/3 on the flash, 1/3 on the first close below the 20-day average,
+// 1/3 when the price closes 15% below its highest close since the flash.
+function renderGuide(all, lv) {
+  const n = all.length, i = n - 1, p = all.map((r) => r.price), cur = all[i];
+  let ep = null, last = -99; for (let k = 0; k < n; k++) if (all[k].zone === 'buy') { if (k - last > 20) ep = k; last = k; }
+  const armed = ep != null && i - ep <= 60, hi20 = Math.max(...p.slice(i - 20, i)), sma20 = p.slice(i - 19).reduce((a, b) => a + b, 0) / 20;
+  const btcOk = cur.btc > lv.btcSma200, brk = cur.price > hi20;
+  let sell = null; for (let k = n - 1; k >= 0 && k >= n - 365; k--) { if (all[k].zone === 'buy') break; if (all[k].zone === 'sell') sell = k; }
+  const peak = sell != null ? Math.max(...p.slice(sell)) : null;
+  const step = (ok, t, d) => `<li class="flex gap-2"><span class="mt-0.5 w-4 shrink-0 font-bold" style="color:${ok ? '#10b981' : 'var(--muted-foreground)'}">${ok ? '✓' : '○'}</span><span><span class="text-[var(--foreground)] font-medium">${t}</span> <span class="text-[var(--muted-foreground)]">${d}</span></span></li>`;
+  const verdict = armed && brk && btcOk ? ['ENTER', '#10b981'] : armed ? ['WAIT', '#f59e0b'] : ['NO SETUP', 'var(--muted-foreground)'];
+  document.getElementById('guide-entry').innerHTML = `<div class="flex items-center justify-between"><h3 class="font-semibold text-sm">Bottom entry</h3><span class="text-xs font-semibold" style="color:${verdict[1]}">${verdict[0]}</span></div><ol class="space-y-1.5 mt-2">` +
+    step(armed, '1. Buy zone flashed in the last 60 days.', ep != null ? `Last started ${all[ep].date}${armed ? `, ${60 - (i - ep)} days left` : ', expired'}.` : 'None yet.') +
+    step(brk, '2. Close above the highest close of the prior 20 days.', `Trigger ${fmtPrice(hi20)}, ${fmtPct(((hi20 / cur.price) - 1) * 100)} from ${fmtPrice(cur.price)}.`) +
+    step(btcOk, '3. BTC above its 200-day average.', `BTC ${fmtAxisPrice(cur.btc)} vs ${fmtAxisPrice(lv.btcSma200)} (${fmtPct(((cur.btc / lv.btcSma200) - 1) * 100)}).`) + '</ol>';
+  const s1 = sell != null, s2 = s1 && p.slice(sell).some((v, k) => k + sell >= 19 && v < p.slice(k + sell - 19, k + sell + 1).reduce((a, b) => a + b, 0) / 20), s3 = s1 && cur.price < peak * 0.85;
+  document.getElementById('guide-exit').innerHTML = `<div class="flex items-center justify-between"><h3 class="font-semibold text-sm">Top exit (sell in thirds)</h3><span class="text-xs font-semibold" style="color:${s1 ? '#ef4444' : 'var(--muted-foreground)'}">${s1 ? 'SELLING' : 'HOLD'}</span></div><ol class="space-y-1.5 mt-2">` +
+    step(s1, '1. Sell zone flashes: sell 1/3.', s1 ? `Flashed ${all[sell].date} at ${fmtPrice(p[sell])}.` : 'Not since the last buy zone.') +
+    step(s2, '2. First close below the 20-day average: sell 1/3.', `20-day average now ${fmtPrice(sma20)}.`) +
+    step(s3, '3. Close 15% below the high since the flash: sell the rest.', s1 ? `Stop ${fmtPrice(peak * 0.85)}.` : 'Armed after step 1.') + '</ol>';
+}
 // Recency-weighted quantile: a day one HEAT_HALF_LIFE ago counts half as much as today.
 function weightedQuantile(pairs, q) {
   const s = [...pairs].sort((a, b) => a[0] - b[0]), tot = s.reduce((t, x) => t + x[1], 0);
@@ -1233,6 +1256,7 @@ function renderZonesTab() {
   document.getElementById('zone-trips-note').innerHTML = `<strong class="text-[var(--foreground)]">Rule fixed since ${RULE_LOCKED}.</strong> ` +
     (fwdTrips.length ? `${fwdTrips.length} buy signal${fwdTrips.length > 1 ? 's' : ''} came after that date: these are true predictions.` : 'Trips bought after that date are true predictions; earlier ones come from the history the rule was built on, so they flatter it.');
   renderCoinZones();
+  renderGuide(all, lv);
 
   document.getElementById('zone-comps-tbody').innerHTML = HEAT_FAMILIES.map((f) => f.comps.map(([name, k, fmt], j) => {
     const c = cur.comps[k], st = c.pct < FLASH_LOW ? ['Oversold', '#10b981'] : c.pct > FLASH_HIGH ? ['Hot', '#ef4444'] : ['—', 'var(--muted-foreground)'];

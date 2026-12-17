@@ -37,3 +37,7 @@ npx serve .   # or: python3 -m http.server 8080
 ### Masked top / bottom test
 
 The "Can the Zones Predict the Next Top and Bottom?" card shows only results from data the rule never saw (research run 2026-12-17): eight other tokens the rule was never fitted to, and PENDLE with the rule re-chosen monthly from past data only. PENDLE tops and bottoms before the rule lock are listed as "Before lock" and are not evidence; the chart shades that history. Tops and bottoms dated after the lock are counted automatically as the forward test.
+
+### Entry / exit guide
+
+A research-backed bottom-entry and top-exit guide (64 coins, macro, liquidity, sentiment and funding data, tested on coins and dates not used to pick the rules) is in [docs/entry-exit-guide.md](docs/entry-exit-guide.md). The Buy / Sell Zones tab shows a live PENDLE checklist for it.
