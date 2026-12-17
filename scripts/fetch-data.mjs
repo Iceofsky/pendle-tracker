@@ -61,6 +61,23 @@ async function fetchJson(url, retries = 3, timeoutMs = 20000) {
 }
 
 // Daily closes for a Binance symbol from startMs to today, paging 1000 candles at a time.
+const BREADTH_COINS = '1INCH AAVE ADA ALGO APT ARB ATOM AVAX AXS BCH BNB BTC CFX CHZ COMP CRV DOGE DOT DYDX EGLD ENS ETC ETH FET FIL GMX GRT HBAR ICP IMX INJ JUP KAVA KSM LDO LINK LTC MANA NEAR OP PENDLE PEPE QNT RUNE SAND SEI SNX SOL STX SUI SUSHI TAO THETA TIA TRX UNI VET WLD XLM XRP XTZ YFI ZEC ZRX'.split(' ');
+
+// [date, share above own 200-day average, coins counted] for each day from MIN_DATE with at least 10 coins counted.
+function computeBreadth(closesByCoin) {
+  const cnt = new Map(), up = new Map();
+  for (const rows of Object.values(closesByCoin)) {
+    let sum = 0;
+    for (let i = 0; i < rows.length; i++) {
+      sum += rows[i][1]; if (i >= 200) sum -= rows[i - 200][1];
+      if (i < 199) continue;
+      const d = rows[i][0]; cnt.set(d, (cnt.get(d) || 0) + 1);
+      if (rows[i][1] > sum / 200) up.set(d, (up.get(d) || 0) + 1);
+    }
+  }
+  return [...cnt.keys()].filter((d) => d >= MIN_DATE && cnt.get(d) >= 10).sort().map((d) => [d, Number(((up.get(d) || 0) / cnt.get(d)).toFixed(3)), cnt.get(d)]);
+}
+
 async function fetchDailyCloses(symbol, startMs) {
   let klines = [];
   let from = startMs;
@@ -263,6 +280,21 @@ async function main() {
     }
   }
 
+  // 6. Market breadth: share of a fixed basket of liquid Binance coins whose close is above their own 200-day
+  //    average (same 64-coin list as the 2026-12-17 research). Feeds the breadth-thrust signal. Non-fatal.
+  let breadth = prev?.breadth || [];
+  try {
+    const closes = {};
+    const queue = [...BREADTH_COINS];
+    const worker = async () => { while (queue.length) { const c = queue.shift(); try { closes[c] = await fetchDailyCloses(`${c}USDT`, Date.UTC(2023, 4, 1)); } catch (e) { console.warn(`Breadth: ${c} failed:`, e.message); } } };
+    await Promise.all(Array.from({ length: 6 }, worker));
+    const got = Object.keys(closes).length;
+    if (got >= BREADTH_COINS.length * 0.8) breadth = computeBreadth(closes);
+    else console.warn(`Breadth: only ${got}/${BREADTH_COINS.length} coins fetched, keeping previous.`);
+  } catch (e) {
+    console.warn('Breadth failed, keeping previous:', e.message);
+  }
+
   const payload = {
     fetchedAt: new Date().toISOString(),
     cgExactStart,
@@ -271,7 +303,8 @@ async function main() {
     priorRevFees,
     dailyRaw,
     marketsEth,
-    majors
+    majors,
+    breadth
   };
 
   fs.mkdirSync(path.dirname(OUT_PATH), { recursive: true });

@@ -269,6 +269,35 @@
 
         <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
           <div>
+            <h2 class="text-sm font-semibold">Market Breadth &amp; Buy-Back Plan</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Breadth = share of 64 liquid coins closing above their own 200-day average (<span style="color:#a78bfa">purple</span>, left), PENDLE price (<span style="color:#38bdf8">blue</span>, right). ▲ = breadth thrust: up 15+ points from its 20-day low, the earliest sign of a V-shaped turn in the tests.</p>
+          </div>
+          <p id="breadth-empty" class="hidden text-xs text-[var(--muted-foreground)]">Breadth data arrives with the next hourly refresh.</p>
+          <div id="breadth-body" class="space-y-3">
+            <p id="breadth-now" class="text-xs leading-relaxed"></p>
+            <div id="breadth-hover" class="text-xs font-mono tabular-nums text-[var(--muted-foreground)]"></div>
+            <div id="chart-breadth" class="w-full overflow-hidden"></div>
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs leading-relaxed">
+              <div class="rounded-lg bg-[var(--background)] border border-[var(--border)] p-3 space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <h3 class="font-semibold text-sm">If you sell part now: buy-back levels</h3>
+                  <label class="inline-flex items-center gap-1.5 text-[var(--muted-foreground)]">Sale price $<input id="plan-sale" type="number" step="0.0001" min="0" class="w-24 rounded-md bg-[var(--card)] border border-[var(--border)] px-2 py-0.5 text-[var(--foreground)] tabular-nums" /></label>
+                </div>
+                <table class="w-full text-left tabular-nums"><tbody id="plan-tbody" class="divide-y divide-[var(--border)]"></tbody></table>
+              </div>
+              <div class="rounded-lg bg-[var(--background)] border border-[var(--border)] p-3 space-y-1.5 text-[var(--muted-foreground)]">
+                <h3 class="font-semibold text-sm text-[var(--foreground)]">What the tests say (run 2026-12-17)</h3>
+                <p><strong class="text-[var(--foreground)]">Sell a third to a half, not all.</strong> Of all past cases like PENDLE now (75–92% below its all-time high, 0.4–0.6× its 200-day average, breadth under 10%), the typical further low was −17% (worst quarter −46%), the median after 180 days was +31%, and after a year selling beat holding only half the time.</p>
+                <p><strong class="text-[var(--foreground)]">Don't buy back on price alone.</strong> Dip levels alone lost to waiting. The buy-back that added value was BTC back above its 200-day average plus a 20-day breakout.</p>
+                <p><strong class="text-[var(--foreground)]">V-shape cost.</strong> In past rebounds with no further 10% drop, this plan cost a median 9% vs holding when selling a third (worst 25%), 14% when selling half (worst 37%), and up to 49–67% when selling everything.</p>
+                <p><strong class="text-[var(--foreground)]">Breadth thrust = insurance, not free.</strong> Also buying back on a thrust cut the worst V cost (selling half: 37% → 24%) but lowered the typical result (+8% → −4% vs holding over a year).</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+          <div>
             <h2 class="text-sm font-semibold">PENDLE Track Record Under the Entry / Exit Rules</h2>
             <p class="text-xs text-[var(--muted-foreground)]">Every PENDLE trade the checklist above would have made. Sell price is the average of the three exit-ladder sales. Worst point = lowest price while held.</p>
           </div>

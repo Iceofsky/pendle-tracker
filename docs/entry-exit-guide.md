@@ -106,3 +106,31 @@ S&P vs 200d, BTC funding):
 - **ETH and TAO:** buy zone armed, same BTC block. **UNI:** watch zone only.
 
 The live checklist on the Buy / Sell Zones tab updates these steps every day.
+
+## 7. Selling part now and buying back (added 2026-12-17)
+
+Cases like PENDLE in December 2026: an altcoin in a buy zone, below 0.65× its 200-day average, with breadth under
+10%. 229 cases from 21 separate months; one-year value vs holding.
+
+**Overall picture:**
+- Typical further low within 180 days: −34%, reached a median of 90 days later.
+- Back to the starting price within a year: 61% of cases.
+- Coins already 88%+ below their all-time high fared better. In the closest match to PENDLE (30 cases, 11 months),
+  the further low was −17% and selling beat holding only half the time.
+
+| Plan | vs holding (median) | Beat holding | V-rebound cost (median / worst) |
+|---|---|---|---|
+| Sell all, stay in cash a year | +100% | 79% | very large |
+| Sell all; buy back 1/3 at −20/−35/−50%, rest on checklist ENTER | +16% | 56% | — |
+| **Sell 1/2, same buy-back** | **+8%** | **56%** | **−14% / −37%** |
+| Sell 1/3, same buy-back | +5% | 56% | −9% / −25% |
+| Sell 1/2, also buy back on a breadth thrust | −4% | 42% | −11% / −24% |
+
+**What it means:**
+- Dip levels alone lost to waiting.
+- The buy-back trigger that added value was the checklist's (a 20-day breakout while BTC is above its 200-day
+  average).
+- A breadth thrust (share of 64 coins above their 200-day average up 15+ points from its 20-day low) is insurance
+  against a V: it cuts the worst case but costs on average.
+
+The Buy / Sell Zones tab shows breadth, thrusts and these buy-back levels from any sale price you enter.

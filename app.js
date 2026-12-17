@@ -233,7 +233,7 @@ async function pullLiveApis(fallbackBase) {
     try { const closes = await fetchDailyCloses(symbol, startMs); if (closes.length) majors[key] = closes; } catch (_) {}
   }));
 
-  return { fetchedAt: new Date().toISOString(), cgExactStart, anchorSupply, priorRevFees, dailyRaw, marketsEth, majors, sourceMode: 'live' };
+  return { fetchedAt: new Date().toISOString(), cgExactStart, anchorSupply, priorRevFees, dailyRaw, marketsEth, majors, breadth: fallbackBase?.breadth || [], sourceMode: 'live' };
 }
 
 // ---------- Derived Metrics & Signals ----------
@@ -654,6 +654,50 @@ function renderGuide(all, lv) {
     step(s1, '1. Sell zone flashes: sell 1/3.', s1 ? `Flashed ${all[sell].date} at ${fmtPrice(p[sell])}.` : 'Not since the last buy zone.') +
     step(s2, '2. First close below the 20-day average: sell 1/3.', `20-day average now ${fmtPrice(sma20)}.`) +
     step(s3, '3. Close 15% below the high since the flash: sell the rest.', s1 ? `Stop ${fmtPrice(peak * 0.85)}.` : 'Armed after step 1.') + '</ol>';
+}
+// Market breadth (share of 64 liquid coins above their own 200-day average, from the hourly feed) and the
+// buy-back plan from the 2026-12-17 research. Thrust = breadth up 15+ points from its lowest of the prior 20 days:
+// the strongest single entry confirmation tested (+15% median 90 days, ~61% winners on unseen coins).
+const THRUST_PTS = 0.15;
+function renderBreadthPlan(all) {
+  const B = (state.rawDataset?.breadth || []).filter((r) => r[0] >= all[0].date);
+  const box = document.getElementById('breadth-body'), none = document.getElementById('breadth-empty');
+  box.classList.toggle('hidden', B.length < 30); none.classList.toggle('hidden', B.length >= 30);
+  if (B.length < 30) return;
+  const px = new Map(all.map((r) => [r.date, r.price]));
+  const rows = B.map(([date, b, n], i) => {
+    const prior = B.slice(Math.max(0, i - 20), i).map((x) => x[1]), lo = prior.length ? Math.min(...prior) : null;
+    return { date, b, n, lo20: lo, thrust: lo != null && b - lo > THRUST_PTS, price: px.get(date) ?? null };
+  });
+  let lastT = -99; const starts = []; rows.forEach((r, i) => { if (r.thrust) { if (i - lastT > 20) starts.push(i); lastT = i; } });
+  const cur = rows[rows.length - 1], need = cur.lo20 + THRUST_PTS, recent = starts.length && rows.length - 1 - starts[starts.length - 1] <= 20 ? rows[starts[starts.length - 1]] : null;
+  const view = state.tfDays >= 9000 ? rows : rows.slice(-state.tfDays), off = rows.length - view.length;
+  const status = recent
+    ? `<span class="font-semibold text-[#10b981]">Thrust on ${recent.date}.</span> Breadth jumped from ${(recent.lo20 * 100).toFixed(0)}% to ${(recent.b * 100).toFixed(0)}%: early sign of a V-shaped turn. If you want insurance against a V, this is the trigger to buy back.`
+    : `<span class="font-semibold text-[var(--foreground)]">No thrust.</span> A thrust needs breadth at ${(need * 100).toFixed(0)}% or more (20-day low ${(cur.lo20 * 100).toFixed(0)}% + 15 points).`;
+  document.getElementById('breadth-now').innerHTML = `<span class="text-2xl font-bold tabular-nums" style="color:${cur.b < 0.1 ? '#10b981' : cur.b > 0.85 ? '#ef4444' : 'var(--foreground)'}">${(cur.b * 100).toFixed(0)}%</span> <span class="text-[var(--muted-foreground)]">of ${cur.n} coins above their 200-day average on ${cur.date}.</span> ${status}`;
+  const readout = (r) => { document.getElementById('breadth-hover').innerHTML = `${r.date}: breadth ${(r.b * 100).toFixed(0)}%${r.thrust ? ' · <span style="color:#10b981">thrust</span>' : ''}${r.price != null ? ` · PENDLE ${fmtPrice(r.price)}` : ''}`; };
+  readout(cur);
+  renderDualChart('chart-breadth', {
+    data: view, height: 220, leftMin: 0, leftMax: 100, leftFmt: (v) => v.toFixed(0) + '%', rightLog: true, rightFmt: fmtPrice,
+    bands: [{ from: 0, to: 10, fill: 'rgba(16,185,129,0.10)', label: 'Washed out < 10%', labelColor: '#10b981' }, { from: 85, to: 100, fill: 'rgba(239,68,68,0.10)', label: 'Euphoric > 85%', labelColor: '#ef4444' }],
+    leftSeries: [{ accessor: (r) => r.b * 100, color: '#a78bfa', width: 2 }],
+    rightSeries: [{ accessor: (r) => r.price, color: '#38bdf8', width: 1.3 }],
+    markers: starts.filter((i) => i >= off).map((i) => ({ index: i - off, value: rows[i].b * 100, dir: 'up', stroke: '#10b981', fill: '#10b981' })),
+    onHover: readout, onLeave: () => readout(cur)
+  });
+  // Buy-back plan: sell part, buy back a third at -20 / -35 / -50% from the sale price, the rest on the checklist
+  // ENTER (20-day breakout + BTC above its 200-day average), or sooner on a breadth thrust.
+  const inp = document.getElementById('plan-sale');
+  if (!inp.value) inp.value = (Number(localStorage.getItem('pendle_plan_sale')) || all[all.length - 1].price).toFixed(4);
+  const sale = Number(inp.value) || all[all.length - 1].price, now = all[all.length - 1].price;
+  const act = pendleAction(state.heat);
+  const leg = (t, lvl, d) => `<tr><td class="py-1.5 pr-3">${t}</td><td class="py-1.5 px-2.5 text-right font-semibold">${lvl}</td><td class="py-1.5 pl-2.5 text-[var(--muted-foreground)]">${d}</td></tr>`;
+  const lvl = (f) => { const v = sale * f; return [fmtPrice(v), now <= v ? '<span class="text-[#10b981] font-medium">at or below now</span>' : `${fmtPct(((v / now) - 1) * 100)} from now`]; };
+  const [l1, d1] = lvl(0.8), [l2, d2] = lvl(0.65), [l3, d3] = lvl(0.5);
+  document.getElementById('plan-tbody').innerHTML =
+    leg('Buy back 1/3', l1, `−20% from sale · ${d1}`) + leg('Buy back 1/3', l2, `−35% from sale · ${d2}`) + leg('Buy back 1/3', l3, `−50% from sale · ${d3}`) +
+    leg('Anything not yet bought', act?.label?.startsWith('ENTER') ? '<span class="text-[#10b981]">NOW</span>' : `close &gt; ${fmtPrice(act?.hi20)}`, `when the checklist says ENTER (also needs BTC above its 200-day average).${recent ? ' <span class="text-[#10b981]">Breadth thrust now: optional V insurance.</span>' : ' Optional V insurance: buy on a breadth thrust.'}`);
 }
 // Recency-weighted quantile: a day one HEAT_HALF_LIFE ago counts half as much as today.
 function weightedQuantile(pairs, q) {
@@ -1253,6 +1297,7 @@ function renderZonesTab() {
   document.getElementById('zone-trips-note').innerHTML = `Shown from ${all[0].date}, when all 12 indicators first have enough history. On 55 coins never used to choose the rule, the same rule won about 70% of trades and the median coin ended at 1.15–1.22×, against 0.15–0.21× for holding.`;
   renderCoinZones();
   renderGuide(all, lv);
+  renderBreadthPlan(all);
 
   document.getElementById('zone-comps-tbody').innerHTML = HEAT_FAMILIES.map((f) => f.comps.map(([name, k, fmt], j) => {
     const c = cur.comps[k], st = c.pct < FLASH_LOW ? ['Oversold', '#10b981'] : c.pct > FLASH_HIGH ? ['Hot', '#ef4444'] : ['—', 'var(--muted-foreground)'];
@@ -1440,6 +1485,7 @@ document.getElementById('ov-show-tvl').addEventListener('change', (e) => { state
 document.getElementById('ov-log-price').addEventListener('change', (e) => { state.ovLogPrice = e.target.checked; renderOverview(); });
 document.getElementById('toggle-log-price').addEventListener('change', (e) => { state.logPrice = e.target.checked; renderValuationTab(); });
 document.getElementById('coin-tabs').addEventListener('click', (e) => { const k = e.target.closest('[data-coin]')?.dataset.coin; if (k) { state.zoneCoin = k; renderCoinZones(); } });
+document.getElementById('plan-sale').addEventListener('change', (e) => { localStorage.setItem('pendle_plan_sale', e.target.value); renderZonesTab(); });
 document.getElementById('toggle-zone-log').addEventListener('change', (e) => { state.zoneLogPrice = e.target.checked; renderZonesTab(); });
 document.getElementById('toggle-log-ps').addEventListener('change', (e) => { state.logPs = e.target.checked; renderValuationTab(); });
 document.getElementById('cliff-search').addEventListener('input', (e) => { state.cliffSearch = e.target.value; renderCliffsTab(); });
