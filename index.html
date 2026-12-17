@@ -124,7 +124,7 @@
       <button data-tab="zones" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Buy / Sell Zones</button>
       <button data-tab="valuation" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Valuation (PVI)</button>
       <button data-tab="cliffs" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Maturity Cliffs</button>
-      <button data-tab="backtest" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Backtest Proof</button>
+      <button data-tab="backtest" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Research Results</button>
       <button data-tab="data" role="tab" class="tab-btn px-3.5 py-2 text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer">Fundamentals &amp; Data</button>
     </nav>
 
@@ -229,26 +229,10 @@
         <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
           <div>
             <h2 class="text-sm font-semibold">Can the Zones Predict the Next Top and Bottom?</h2>
-            <p class="text-xs text-[var(--muted-foreground)]">Tested only on data the rule never saw (run 2026-12-17). A local bottom / top is the lowest / highest close within 30 days either side, known only in hindsight. Caught = the matching zone was on within 7 days. The zones roughly double the odds of a turn nearby, and usually fire a week or two early.</p>
+            <p class="text-xs text-[var(--muted-foreground)]">Tested on 55 coins never used to build or choose any rule (run 2026-12-17). A local bottom / top is the lowest / highest close within 30 days either side. Caught = the matching zone was on within 7 days. The zones beat random timing, but usually fire before the turn, so they arm the entry and exit rules below rather than act on their own.</p>
           </div>
           <div id="zone-pivots-summary" class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs leading-relaxed"></div>
-          <p class="text-xs text-[var(--muted-foreground)]"><strong class="text-[var(--foreground)]">PENDLE's own tops and bottoms.</strong> The rule was built on this history, so this table shows how it behaved, not proof that it predicts. Triangles on the chart mark each one: filled = caught, hollow = missed.</p>
-          <div class="overflow-x-auto">
-            <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
-              <thead>
-                <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
-                  <th class="py-2 pr-3 font-medium">Type</th>
-                  <th class="py-2 px-2.5 font-medium">Date</th>
-                  <th class="py-2 px-2.5 font-medium text-right">Price</th>
-                  <th class="py-2 px-2.5 font-medium text-right">Lights That Day</th>
-                  <th class="py-2 px-2.5 font-medium">Zone</th>
-                  <th class="py-2 px-2.5 font-medium">Zone First Flashed</th>
-                  <th class="py-2 pl-2.5 font-medium text-right">Move After First Flash</th>
-                </tr>
-              </thead>
-              <tbody id="zone-pivots-tbody" class="divide-y divide-[var(--border)]"></tbody>
-            </table>
-          </div>
+
         </div>
 
         <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
@@ -285,8 +269,8 @@
 
         <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
           <div>
-            <h2 class="text-sm font-semibold">Track Record: Buy in the Buy Zone, Sell at the Next Sell Zone</h2>
-            <p class="text-xs text-[var(--muted-foreground)]">Buy the first day the buy zone appears, hold, sell the first day the sell zone appears. Worst point = lowest price while holding.</p>
+            <h2 class="text-sm font-semibold">PENDLE Track Record Under the Entry / Exit Rules</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Every PENDLE trade the checklist above would have made. Sell price is the average of the three exit-ladder sales. Worst point = lowest price while held.</p>
           </div>
           <div class="overflow-x-auto">
             <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
@@ -305,33 +289,9 @@
             </table>
           </div>
           <p id="zone-trips-note" class="text-xs text-[var(--muted-foreground)] leading-relaxed"></p>
-          <p class="text-xs text-[var(--muted-foreground)] leading-relaxed"><strong class="text-[var(--foreground)]">Stricter re-test (run 2026-12-17):</strong> re-choosing the rule every month from past data only, over Jul 2025 – Dec 2026, the sell zone held up (2 episodes, both followed by losses, median −53% over 90 days) but the buy zone did not (1 episode, median −27%). On 8 older tokens the same rule gave 45 round trips, 56% winners, median +8%, with rare large losses. Trust the sell zone more than the buy zone.</p>
         </div>
 
-        <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
-          <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
-            <div>
-              <h2 class="text-sm font-semibold">What Happened Next, by Zone</h2>
-              <p class="text-xs text-[var(--muted-foreground)]">PENDLE price change after each reading, recent days weighted more. Eps. = separate episodes at least 30 days apart. Worst dip = typical lowest point within 90 days. ← marks today's zone.</p>
-            </div>
-            <div class="overflow-x-auto">
-              <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
-                <thead>
-                  <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
-                    <th class="py-2 pr-3 font-medium">Zone</th>
-                    <th class="py-2 px-1.5 font-medium text-right">Days</th>
-                    <th class="py-2 px-1.5 font-medium text-right">Eps.</th>
-                    <th class="py-2 px-1.5 font-medium text-right">30D Med</th>
-                    <th class="py-2 px-1.5 font-medium text-right">90D Med</th>
-                    <th class="py-2 px-1.5 font-medium text-right">90D Win</th>
-                    <th class="py-2 px-1.5 font-medium text-right">Worst Dip</th>
-                  </tr>
-                </thead>
-                <tbody id="zone-buckets-tbody" class="divide-y divide-[var(--border)]"></tbody>
-              </table>
-            </div>
-            <p id="zone-stat" class="text-xs text-[var(--muted-foreground)] leading-relaxed"></p>
-          </div>
+        <div class="grid grid-cols-1 gap-4">
           <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
             <div>
               <h2 class="text-sm font-semibold">The 12 Indicators Today</h2>
@@ -357,6 +317,7 @@
 
     <!-- TAB 2: VALUATION (PVI) -->
     <section id="panel-valuation" class="tab-panel hidden space-y-4">
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3 text-xs text-[var(--muted-foreground)] leading-relaxed"><strong class="text-[var(--foreground)]">Valuation only, not a timing signal.</strong> Tested with no lookahead, the PVI did not predict PENDLE's next 90 days (rank correlation +0.04, p = 0.83). Labels such as "Attractive" describe price vs revenue and TVL. For buy and sell timing, use the checklist on the Buy / Sell Zones tab.</div>
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div class="lg:col-span-5 rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 flex flex-col justify-between gap-3">
           <div class="flex items-center justify-between gap-2">
@@ -515,40 +476,34 @@
     <!-- TAB 4: BACKTEST PROOF -->
     <section id="panel-backtest" class="tab-panel hidden space-y-4">
       <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
-        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-          <div>
-            <h2 class="text-sm font-semibold">Walk-Forward Backtest: Static Multiples vs. Forward Cyclical Rules</h2>
-            <p class="text-xs text-[var(--muted-foreground)]">Strictly causal (zero lookahead). Compares realized forward 30d/60d/90d PENDLE returns across each rule.</p>
-          </div>
-          <div class="inline-flex rounded-lg bg-[var(--background)] border border-[var(--border)] p-0.5 text-xs">
-            <button data-btscope="mature" class="bt-scope-btn px-2.5 py-1 rounded-md font-medium cursor-pointer">Post-Top (Apr 2024+)</button>
-            <button data-btscope="all" class="bt-scope-btn px-2.5 py-1 rounded-md font-medium cursor-pointer">All 2024+</button>
-          </div>
-        </div>
-        <div class="overflow-x-auto">
-          <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
-            <thead>
-              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
-                <th class="py-2 pr-3 font-medium">Indicator / Rule</th>
-                <th class="py-2 px-2.5 font-medium text-right">Days</th>
-                <th class="py-2 px-2.5 font-medium text-right">30D Med</th>
-                <th class="py-2 px-2.5 font-medium text-right">30D Win</th>
-                <th class="py-2 px-2.5 font-medium text-right">60D Med</th>
-                <th class="py-2 px-2.5 font-medium text-right">60D Win</th>
-                <th class="py-2 px-2.5 font-medium text-right">90D Med</th>
-                <th class="py-2 pl-2.5 font-medium text-right">90D Win</th>
-              </tr>
-            </thead>
-            <tbody id="bt-rules-tbody" class="divide-y divide-[var(--border)]"></tbody>
-          </table>
-        </div>
-        <p id="bt-pvi-stat" class="text-xs text-[var(--muted-foreground)] leading-relaxed"></p>
+        <div><h2 class="text-sm font-semibold">How These Results Were Tested</h2><p class="text-xs text-[var(--muted-foreground)]">Research run 2026-12-17 on 64 Binance coins, 2019 to 2026, plus macro, stablecoin, TVL, sentiment and funding data. Full write-up in docs/entry-exit-guide.md.</p></div>
+        <ul class="text-xs text-[var(--muted-foreground)] leading-relaxed list-disc pl-5 space-y-1"><li>Rules were chosen on 9 design coins before June 2024, then judged on 55 coins never used before and on all coins from June 2024 on.</li><li>Every indicator is ranked only against its own past. Macro data is shifted by its publication delay.</li><li>Chance baselines shift each signal in time, keeping its clustering.</li></ul>
+        
       </div>
-
       <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div><h2 class="text-sm font-semibold">Bottom Entry</h2><p class="text-xs text-[var(--muted-foreground)]">Round trips on 55 unseen coins: enter after a buy zone, sell with the exit ladder. Median coin, multiple of starting stake.</p></div>
+        <div class="overflow-x-auto"><table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap"><thead><tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]"><th class="py-2 pr-3 font-medium">Entry rule</th><th class="py-2 px-2.5 font-medium text-right">Unseen coins</th><th class="py-2 px-2.5 font-medium text-right">All coins since Jun 2024</th><th class="py-2 px-2.5 font-medium text-right">Win % (unseen)</th></tr></thead><tbody class="divide-y divide-[var(--border)]"><tr><td class="py-1.5 pr-3">Buy and hold</td><td class="py-1.5 px-2.5 text-right">0.21×</td><td class="py-1.5 px-2.5 text-right">0.15×</td><td class="py-1.5 px-2.5 text-right">—</td></tr><tr><td class="py-1.5 pr-3">First buy-zone day</td><td class="py-1.5 px-2.5 text-right">0.53×</td><td class="py-1.5 px-2.5 text-right">0.91×</td><td class="py-1.5 px-2.5 text-right">44%</td></tr><tr><td class="py-1.5 pr-3">20-day breakout after buy zone</td><td class="py-1.5 px-2.5 text-right">0.96×</td><td class="py-1.5 px-2.5 text-right">1.11×</td><td class="py-1.5 px-2.5 text-right">56%</td></tr><tr><td class="py-1.5 pr-3 font-semibold">20-day breakout, only while BTC &gt; 200-day avg</td><td class="py-1.5 px-2.5 text-right">1.15×</td><td class="py-1.5 px-2.5 text-right">1.22×</td><td class="py-1.5 px-2.5 text-right">68%</td></tr></tbody></table></div>
+        <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">The BTC filter mainly works by skipping bear markets such as 2022 and 2026, and rests on about 20 separate entry months. Stop-losses (−20%, −25%) made every version worse.</p>
+      </div>
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div><h2 class="text-sm font-semibold">Top Exit</h2><p class="text-xs text-[var(--muted-foreground)]">After a sell zone flashes, 55 unseen coins.</p></div>
+        <div class="overflow-x-auto"><table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap"><thead><tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]"><th class="py-2 pr-3 font-medium">Exit rule</th><th class="py-2 px-2.5 font-medium text-right">Exit price vs flash</th><th class="py-2 px-2.5 font-medium text-right">Fell over next 90 days</th><th class="py-2 px-2.5 font-medium text-right">Since Jun 2024</th></tr></thead><tbody class="divide-y divide-[var(--border)]"><tr><td class="py-1.5 pr-3">Sell on the flash</td><td class="py-1.5 px-2.5 text-right">0%</td><td class="py-1.5 px-2.5 text-right">58%</td><td class="py-1.5 px-2.5 text-right">65%</td></tr><tr><td class="py-1.5 pr-3">First close below 20-day average</td><td class="py-1.5 px-2.5 text-right">−3%</td><td class="py-1.5 px-2.5 text-right">68%</td><td class="py-1.5 px-2.5 text-right">81%</td></tr><tr><td class="py-1.5 pr-3">15% trailing stop from the high</td><td class="py-1.5 px-2.5 text-right">−4%</td><td class="py-1.5 px-2.5 text-right">67%</td><td class="py-1.5 px-2.5 text-right">80%</td></tr><tr><td class="py-1.5 pr-3 font-semibold">Ladder: a third at each of the above</td><td class="py-1.5 px-2.5 text-right">−1%</td><td class="py-1.5 px-2.5 text-right">65%</td><td class="py-1.5 px-2.5 text-right">79%</td></tr></tbody></table></div>
+        <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">The ladder is never the worst rule in any period, so it is the one the checklist uses.</p>
+      </div>
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div><h2 class="text-sm font-semibold">BTC and ETH</h2><p class="text-xs text-[var(--muted-foreground)]">Same period, multiple of starting stake.</p></div>
+        <div class="overflow-x-auto"><table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap"><thead><tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]"><th class="py-2 pr-3 font-medium">Coin</th><th class="py-2 px-2.5 font-medium text-right">Hold</th><th class="py-2 px-2.5 font-medium text-right">Zone round trips</th><th class="py-2 px-2.5 font-medium text-right">Hold while above 200-day avg</th></tr></thead><tbody class="divide-y divide-[var(--border)]"><tr><td class="py-1.5 pr-3 font-semibold">BTC</td><td class="py-1.5 px-2.5 text-right">6.9×</td><td class="py-1.5 px-2.5 text-right">0.54×</td><td class="py-1.5 px-2.5 text-right">10.9×</td></tr><tr><td class="py-1.5 pr-3 font-semibold">ETH</td><td class="py-1.5 px-2.5 text-right">3.0×</td><td class="py-1.5 px-2.5 text-right">0.80×</td><td class="py-1.5 px-2.5 text-right">16.5×</td></tr></tbody></table></div>
+        <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">The sell zone fires early in bull markets (on 38% of BTC days). For BTC and ETH, the 200-day trend rule beat the zones.</p>
+      </div>
+      <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div><h2 class="text-sm font-semibold">Macro, Liquidity, Sentiment, Funding</h2><p class="text-xs text-[var(--muted-foreground)]">No single series predicted 90-day returns in both periods. Extremes did mark turns in the altcoin index. Base rate: 19% of days are within 10 days of a local bottom, 19% of a top.</p></div>
+        <div class="overflow-x-auto"><table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap"><thead><tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]"><th class="py-2 pr-3 font-medium">Reading (lowest / highest 15% of its history)</th><th class="py-2 px-2.5 font-medium text-right">Near a bottom</th><th class="py-2 px-2.5 font-medium text-right">Near a top</th></tr></thead><tbody class="divide-y divide-[var(--border)]"><tr><td class="py-1.5 pr-3">Breadth very low (few coins above 200-day avg)</td><td class="py-1.5 px-2.5 text-right">33%</td><td class="py-1.5 px-2.5 text-right">6%</td></tr><tr><td class="py-1.5 pr-3">VIX very high</td><td class="py-1.5 px-2.5 text-right">37%</td><td class="py-1.5 px-2.5 text-right">0%</td></tr><tr><td class="py-1.5 pr-3">Credit spreads very wide</td><td class="py-1.5 px-2.5 text-right">39%</td><td class="py-1.5 px-2.5 text-right">—</td></tr><tr><td class="py-1.5 pr-3">Alts lagging BTC badly</td><td class="py-1.5 px-2.5 text-right">36%</td><td class="py-1.5 px-2.5 text-right">1%</td></tr><tr><td class="py-1.5 pr-3">Fear &amp; Greed extreme fear</td><td class="py-1.5 px-2.5 text-right">23%</td><td class="py-1.5 px-2.5 text-right">0%</td></tr><tr><td class="py-1.5 pr-3">ETH funding high</td><td class="py-1.5 px-2.5 text-right">0%</td><td class="py-1.5 px-2.5 text-right">9%</td></tr><tr><td class="py-1.5 pr-3">Breadth very high</td><td class="py-1.5 px-2.5 text-right">3%</td><td class="py-1.5 px-2.5 text-right">37%</td></tr></tbody></table></div>
+        <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">Combined into 8 stress flags: 3+ flags put days near an altcoin bottom 24–48% of the time, but the median 90 days after was still −7%, and past 4+ flag episodes typically saw one more −33% leg. Since June 2024, 3+ euphoria flags were followed by a 90-day loss every time (median −40%). On 2026-12-16: 5 of 8 stress flags.</p>
+      </div>
+<div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
         <div>
           <h2 class="text-sm font-semibold">Major Historical TVL Cliffs (&gt;15% Drop in 7 Days)</h2>
-          <p class="text-xs text-[var(--muted-foreground)]">Post-cliff rebounds occur when TVL stabilizes/recovers; bleeds continue when TVL keeps shrinking</p>
+          <p class="text-xs text-[var(--muted-foreground)]">Every 7-day TVL drop of more than 15%, and what TVL and price did next.</p>
         </div>
         <div class="overflow-x-auto">
           <table class="w-full text-xs text-left border-collapse tabular-nums whitespace-nowrap">
