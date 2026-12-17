@@ -710,9 +710,12 @@ function renderOverview() {
     </div>
   `).join('');
 
+  // Shading and signal come from the 12-indicator zones (Buy / Sell Zones tab), so both charts always agree.
+  const zoneByDate = new Map((state.heat?.rows || []).map((r) => [r.date, r.zone]));
+  const zAt = (r) => zoneByDate.get(r.date) || null;
   function setOvReadout(r) {
-    const sig = r.isBuyZone ? 'Buy Zone' : r.isSellZone ? 'Overheated Top' : (r.tvlVs90 < -15 && r.pRet90 < -25 ? 'Washed Out (Wait)' : 'Neutral');
-    const sc = r.isBuyZone ? '#10b981' : r.isSellZone ? '#ef4444' : 'var(--muted-foreground)';
+    const zk = zAt(r), sig = zk ? { buy: 'Buy zone', watch: 'Watch (too early)', neutral: 'Neutral', sell: 'Sell zone' }[zk] : 'No zone data';
+    const sc = zk ? ZONES[zk].color : 'var(--muted-foreground)';
     const f90Col = r.fwd90 == null ? 'var(--muted-foreground)' : r.fwd90 >= 0 ? '#10b981' : '#ef4444';
     document.getElementById('ov-readout').innerHTML = `
       <div><div class="text-[var(--muted-foreground)]">Date</div><div class="font-semibold">${r.date}</div></div>
@@ -748,8 +751,8 @@ function renderOverview() {
   let svg = `<svg viewBox="0 0 ${W} ${H}" class="chart-svg" style="height:${H}px">`;
   const bw = Math.max(1.2, cw / n + 0.5);
   for (let i = 0; i < n; i++) {
-    if (win[i].isBuyZone) svg += `<rect x="${(xPos(i) - bw / 2).toFixed(1)}" y="${pad.top}" width="${bw.toFixed(1)}" height="${ch}" fill="rgba(16,185,129,0.22)" />`;
-    else if (win[i].isSellZone) svg += `<rect x="${(xPos(i) - bw / 2).toFixed(1)}" y="${pad.top}" width="${bw.toFixed(1)}" height="${ch}" fill="rgba(239,68,68,0.20)" />`;
+    if (zAt(win[i]) === 'buy') svg += `<rect x="${(xPos(i) - bw / 2).toFixed(1)}" y="${pad.top}" width="${bw.toFixed(1)}" height="${ch}" fill="rgba(16,185,129,0.22)" />`;
+    else if (zAt(win[i]) === 'sell') svg += `<rect x="${(xPos(i) - bw / 2).toFixed(1)}" y="${pad.top}" width="${bw.toFixed(1)}" height="${ch}" fill="rgba(239,68,68,0.20)" />`;
   }
   for (let i = 0; i <= 4; i++) {
     const pv = state.ovLogPrice ? Math.pow(10, Math.log10(pMin) + (i / 4) * (Math.log10(pMax) - Math.log10(pMin))) : pMin + (i / 4) * (pMax - pMin);
@@ -809,16 +812,16 @@ function renderOverview() {
     const v = list.map((r) => r.fwd90).filter((x) => x !== null).sort((a, b) => a - b);
     return v.length ? { med: quantile(v, 0.5), win: (v.filter((x) => x > 0).length / v.length) * 100 } : { med: 0, win: 0 };
   };
-  const buyS = calc90(mature.filter((r) => r.isBuyZone));
-  const sellS = calc90(mature.filter((r) => r.isSellZone));
+  const buyS = calc90(mature.filter((r) => zAt(r) === 'buy'));
+  const sellS = calc90(mature.filter((r) => zAt(r) === 'sell'));
   const trapS = calc90(mature.filter((r) => r.ps < 20));
   document.getElementById('ov-proof-strip').innerHTML = `
     <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5">
-      <div class="text-xs text-[var(--muted-foreground)]">Green Buy Zones (Apr 2024+)</div>
+      <div class="text-xs text-[var(--muted-foreground)]">Buy Zone days (Jul 2024+)</div>
       <div class="text-lg font-bold text-[#10b981] tabular-nums mt-0.5">${fmtPct(buyS.med)} <span class="text-xs font-medium text-[var(--muted-foreground)]">med 90d · ${buyS.win.toFixed(0)}% win</span></div>
     </div>
     <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5">
-      <div class="text-xs text-[var(--muted-foreground)]">Red Top Zones (Apr 2024+)</div>
+      <div class="text-xs text-[var(--muted-foreground)]">Sell Zone days (Jul 2024+)</div>
       <div class="text-lg font-bold text-[#ef4444] tabular-nums mt-0.5">${fmtPct(sellS.med)} <span class="text-xs font-medium text-[var(--muted-foreground)]">med 90d · ${(100 - sellS.win).toFixed(0)}% dropped</span></div>
     </div>
     <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5">
