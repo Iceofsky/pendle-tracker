@@ -541,7 +541,7 @@ function computeCoinZones(key) {
   for (let i = 0; i < n; i++) {
     if (pct.some((c) => c[i] == null)) continue;
     const nLow = pct.filter((c) => c[i] < FLASH_LOW).length, nHigh = pct.filter((c) => c[i] > FLASH_HIGH).length;
-    rows.push({ date: D[i], price: p[i], nLow, nHigh, zone: nHigh >= sellN ? 'sell' : nLow >= buyN ? 'buy' : nLow >= watchN ? 'watch' : 'neutral', fwd90: i + 90 < n ? ((p[i + 90] / p[i]) - 1) * 100 : null });
+    rows.push({ date: D[i], price: p[i], sma200: sma(p, i, 200), nLow, nHigh, zone: nHigh >= sellN ? 'sell' : nLow >= buyN ? 'buy' : nLow >= watchN ? 'watch' : 'neutral', fwd90: i + 90 < n ? ((p[i + 90] / p[i]) - 1) * 100 : null });
   }
   if (rows.length < 60) return null;
   return (coinZoneCache[key] = { ck, rows, pivots: zonePivots(rows), K, buyN, sellN, watchN, names: raw.map((r) => r[0]) });
@@ -553,21 +553,26 @@ function renderCoinZones() {
   body.classList.toggle('hidden', !h); empty.classList.toggle('hidden', Boolean(h));
   if (!h) { empty.textContent = `${coin.sym} prices are not loaded yet. They arrive with the next data refresh (hourly), or press Refresh.`; return; }
   const all = h.rows, rows = state.tfDays >= 9000 ? all : all.slice(-state.tfDays), cur = all[all.length - 1], z = ZONES[cur.zone];
-  const pill = document.getElementById('coin-pill'); pill.textContent = z.label; pill.style.color = z.color; pill.style.background = z.bg;
-  document.getElementById('coin-now').innerHTML = `<strong class="text-[var(--foreground)]">${coin.sym} ${fmtPrice(cur.price)}</strong> on ${cur.date}: ${cur.nLow} of ${h.K} indicators oversold, ${cur.nHigh} hot. Buy zone needs ${h.buyN}+ oversold, sell zone ${h.sellN}+ hot.`;
+  // BTC and ETH trended up over the test period: there the zones lost to holding (BTC 0.34x vs 3.84x) and the
+  // 200-day trend rule won (7.2x, ETH 9.5x), so for them the action is the trend rule and the zones are context only.
+  const trendCoin = coin.key === 'btc' || coin.key === 'eth', above = cur.sma200 != null && cur.price > cur.sma200;
+  const pill = document.getElementById('coin-pill');
+  if (trendCoin) { pill.textContent = above ? 'HOLD · ABOVE 200-DAY AVG' : 'OUT · BELOW 200-DAY AVG'; pill.style.color = above ? '#10b981' : '#ef4444'; pill.style.background = above ? 'rgba(16,185,129,0.14)' : 'rgba(239,68,68,0.14)'; }
+  else { pill.textContent = z.label; pill.style.color = z.color; pill.style.background = z.bg; }
+  document.getElementById('coin-now').innerHTML = `<strong class="text-[var(--foreground)]">${coin.sym} ${fmtPrice(cur.price)}</strong> on ${cur.date}: ${cur.nLow} of ${h.K} indicators oversold, ${cur.nHigh} hot. Buy zone needs ${h.buyN}+ oversold, sell zone ${h.sellN}+ hot.` + (trendCoin ? ` <strong class="text-[var(--foreground)]">For ${coin.sym}, use the 200-day trend rule instead:</strong> hold while the price closes above its 200-day average (${fmtAxisPrice(cur.sma200)}, dashed line), be out below it. Price is ${fmtPct(((cur.price / cur.sma200) - 1) * 100)} vs the average.` : '');
   const readout = (r) => { const rz = ZONES[r.zone]; document.getElementById('coin-hover-val').innerHTML = `${r.date}: ${fmtPrice(r.price)} · <span style="color:${rz.color}">${rz.label}</span> · ${r.nLow} oversold, ${r.nHigh} hot${r.fwd90 != null ? ` · next 90 days ${fmtPct(r.fwd90)}` : ''}`; };
   readout(cur);
   const off = all.length - rows.length;
   renderDualChart('chart-coin', {
     data: rows, height: 320, leftFmt: fmtAxisPrice, leftLog: state.zoneLogPrice, rightMin: 0, rightMax: h.K * 3, rightFmt: (v) => (v <= h.K ? v.toFixed(0) : ''),
-    leftSeries: [{ accessor: (r) => r.price, color: ZONES.neutral.color, width: 2.6, colorFn: (r) => ZONES[r.zone].color }],
+    leftSeries: [{ accessor: (r) => r.price, color: ZONES.neutral.color, width: 2.6, colorFn: (r) => ZONES[r.zone].color }].concat(trendCoin ? [{ accessor: (r) => r.sma200, color: '#e5e7eb', width: 1.2, dash: '5 4' }] : []),
     markers: h.pivots.filter((v) => v.i >= off).map((v) => ({ index: v.i - off, value: v.price, dir: v.type === 'bottom' ? 'up' : 'down', stroke: v.type === 'bottom' ? ZONES.buy.color : ZONES.sell.color, fill: v.caught ? (v.type === 'bottom' ? ZONES.buy.color : ZONES.sell.color) : 'var(--card)' })),
     rightSeries: [{ accessor: (r) => r.nLow, color: '#10b981', type: 'bars' }],
     onHover: readout, onLeave: () => readout(cur)
   });
   const side = (type) => { const pv = h.pivots.filter((v) => v.type === type); return `${pv.filter((v) => v.caught).length} of ${pv.length}`; };
   const share = (zk) => Math.round((all.filter((r) => r.zone === zk).length / all.length) * 100);
-  document.getElementById('coin-note').innerHTML = `Since ${all[0].date}: sell zone was on at <strong style="color:${ZONES.sell.color}">${side('top')} local tops</strong>, buy zone at <strong style="color:${ZONES.buy.color}">${side('bottom')} local bottoms</strong>. For scale: the sell zone is on ${share('sell')}% of days and the buy zone ${share('buy')}%, so a zone that is on often catches more turns by default. Uses ${h.K} indicators: ${h.names.join(', ')}. No TVL or revenue here, so this is a price-and-market read only.${coin.key === 'tao' ? ' TAO has a short history and was not part of the 8-token test above.' : ''}`;
+  document.getElementById('coin-note').innerHTML = `Since ${all[0].date}: sell zone was on at <strong style="color:${ZONES.sell.color}">${side('top')} local tops</strong>, buy zone at <strong style="color:${ZONES.buy.color}">${side('bottom')} local bottoms</strong>. For scale: the sell zone is on ${share('sell')}% of days and the buy zone ${share('buy')}%, so a zone that is on often catches more turns by default. Uses ${h.K} indicators: ${h.names.join(', ')}. No TVL or revenue here, so this is a price-and-market read only.${trendCoin ? ` On ${coin.sym}, buying in the buy zone and selling in the sell zone turned 1 into ${coin.key === 'btc' ? '0.34×' : '0.42×'} from 2018 to 2026, against ${coin.key === 'btc' ? '3.84×' : '1.60×'} for holding and ${coin.key === 'btc' ? '7.2×' : '9.5×'} for the 200-day trend rule. In an uptrend the price indicators stay hot for months, so red here means stretched, not sell.` : ''}${coin.key === 'tao' ? ' TAO has a short history and was not part of the 8-token test above.' : ''}`;
 }
 // Entry / exit checklist from the 2026-12-17 cross-coin research (docs/entry-exit-guide.md).
 // Entry: a buy zone in the last 60 days, then a close above the prior 20-day high, while BTC is above its 200-day average.
@@ -931,7 +936,11 @@ function renderDualChart(containerId, opts) {
   // so the line itself can show a per-day state such as the zone.
   const linePath = (s, y, defW) => {
     const pt = (i) => `${xPos(i).toFixed(1)},${y(s.accessor(data[i])).toFixed(1)}`, w = s.width || defW;
-    if (!s.colorFn) return `<path d="M ${data.map((_, i) => pt(i)).join(' L ')}" fill="none" stroke="${s.color}" stroke-width="${w}" />`;
+    if (!s.colorFn) {
+      let d = '', pen = false;
+      for (let i = 0; i < n; i++) { const v = s.accessor(data[i]); if (v == null || !isFinite(v)) { pen = false; continue; } d += `${pen ? ' L' : ' M'} ${pt(i)}`; pen = true; }
+      return `<path d="${d.trim()}" fill="none" stroke="${s.color}" stroke-width="${w}"${s.dash ? ` stroke-dasharray="${s.dash}" opacity="0.8"` : ''} />`;
+    }
     let out = '';
     for (let i = 0; i < n - 1;) {
       const col = s.colorFn(data[i]) || s.color; let j = i + 1;
